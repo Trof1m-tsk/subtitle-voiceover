@@ -10,6 +10,7 @@ The frontend (PWA) is served from ../frontend on the same origin.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import difflib
 import hmac
@@ -73,7 +74,10 @@ OCR_PROMPT = """На изображении полоса с экрана тел�
 Задача: дословно прочитать текст субтитров.
 - Исправь только явные ошибки распознавания (искажённые буквы), не перефразируй.
 - Если перед репликой есть имя говорящего (например «Артур:» или «Датч ван дер Линде:»), вынеси его в поле speaker.
-  В text имя не включай. Если в полосе несколько реплик разных персонажей, верни только последнюю.
+  В text имя не включай.
+- В полосе может быть несколько реплик сразу (например, Артур и Сьюзан). Верни КАЖДУЮ реплику отдельным
+  элементом списка lines, в порядке сверху вниз, каждую со своим speaker. Одна реплика, перенесённая
+  на две строки, это один элемент.
 - speaker_gender: пол говорящего, "male" или "female".
   Сначала сверься со списком персонажей RDR2 ниже (имена в русской локализации могут писаться по-разному,
   сопоставляй по смыслу: «Эбигейл» = «Абигейл», «мисс Гримшоу» = «Сьюзан Гримшоу» и т.п.).
@@ -88,10 +92,10 @@ OCR_PROMPT = """На изображении полоса с экрана тел�
   Если персонажа нет в списке: определи по имени или по слову-обозначению («Прохожая», «Женщина»,
   «Продавщица» = female; «Незнакомец», «Мужчина», «Бандит», «Шериф» = male). Если имени нет вовсе,
   определи по грамматике реплики («я сказала», «я устала» = female). Если понять нельзя, верни "unknown".
-- Если субтитров нет или текст нечитаем, верни пустую строку в text.
+- Если субтитров нет или текст нечитаем, верни пустой список lines.
 
 Ответь ТОЛЬКО JSON без пояснений:
-{"speaker": "<имя или пустая строка>", "speaker_gender": "male|female|unknown", "text": "<реплика>"}"""
+{"lines": [{"speaker": "<имя или пустая строка>", "speaker_gender": "male|female|unknown", "text": "<реплика>"}]}"""
 
 
 def normalize(s: str) -> str:
@@ -112,14 +116,7 @@ def is_same_line(a: str, b: str) -> bool:
     return difflib.SequenceMatcher(None, a, b).ratio() >= SAME_LINE_RATIO
 
 
-def parse_ocr_json(raw: str) -> dict:
-    match = re.search(r"\{.*\}", raw, re.S)
-    if not match:
-        return {"speaker": "", "gender": "unknown", "text": ""}
-    try:
-        data = json.loads(match.group(0))
-    except json.JSONDecodeError:
-        return {"speaker": "", "gender": "unknown", "text": ""}
+def _parse_line(data: dict) -> dict:
     gender = str(data.get("speaker_gender") or "").strip().lower()
     return {
         "speaker": str(data.get("speaker") or "").strip(),
@@ -128,10 +125,24 @@ def parse_ocr_json(raw: str) -> dict:
     }
 
 
-async def ocr(image_bytes: bytes, media_type: str) -> dict:
+def parse_ocr_json(raw: str) -> list[dict]:
+    """Model answer -> list of subtitle lines (top to bottom), empty texts dropped."""
+    match = re.search(r"\{.*\}", raw, re.S)
+    if not match:
+        return []
+    try:
+        data = json.loads(match.group(0))
+    except json.JSONDecodeError:
+        return []
+    items = data.get("lines") if isinstance(data.get("lines"), list) else [data]  # old single-line format
+    lines = [_parse_line(x) for x in items if isinstance(x, dict)]
+    return [ln for ln in lines if ln["text"]]
+
+
+async def ocr(image_bytes: bytes, media_type: str) -> list[dict]:
     resp = await client.messages.create(
         model=MODEL,
-        max_tokens=400,
+        max_tokens=600,
         messages=[
             {
                 "role": "user",
@@ -297,7 +308,8 @@ def speaker_role(speaker: str, gender: str) -> str:
 @app.post("/api/frame")
 async def frame(
     image: UploadFile = File(...),
-    last_text: str = Form(""),
+    last_text: str = Form(""),                  # legacy: the last spoken line
+    recent: str = Form("[]"),                   # JSON list of recently spoken lines
     voice: str = Form(DEFAULT_VOICE),            # legacy single voice
     voice_arthur: str = Form(""),
     voice_male: str = Form(""),
@@ -309,36 +321,54 @@ async def frame(
     media_type = image.content_type if image.content_type in ("image/jpeg", "image/png", "image/webp") else "image/jpeg"
 
     try:
-        result = await ocr(image_bytes, media_type)
+        found = await ocr(image_bytes, media_type)
     except Exception as exc:  # noqa: BLE001
         log.exception("OCR failed")
         return JSONResponse({"error": f"ocr: {exc}"}, status_code=502)
     t_ocr = time.perf_counter() - t0
+    ocr_ms = round(t_ocr * 1000)
 
-    text = result["text"]
-    if not text:
-        return {"status": "empty", "ocr_ms": round(t_ocr * 1000)}
-    if is_same_line(text, last_text):
-        return {"status": "same", "text": text, "ocr_ms": round(t_ocr * 1000)}
-
-    role = speaker_role(result["speaker"], result["gender"])
-    chosen = {"arthur": voice_arthur, "male": voice_male, "female": voice_female}[role] or voice
-    base = {"status": "new", "speaker": result["speaker"], "gender": result["gender"], "role": role,
-            "voice": chosen, "text": text, "ocr_ms": round(t_ocr * 1000)}
-
-    if chosen == "device":  # the phone speaks it with its built-in voice
-        log.info("[%s/%s] %s  (ocr %.0f ms, device voice)", result["speaker"] or "-", role, text, t_ocr * 1000)
-        return {**base, "total_ms": round(t_ocr * 1000)}
+    if not found:
+        return {"status": "empty", "ocr_ms": ocr_ms, "lines": []}
 
     try:
-        audio = await synthesize(text, chosen, rate)
+        spoken = [str(x) for x in json.loads(recent) if x] if recent else []
+    except (json.JSONDecodeError, TypeError):
+        spoken = []
+    if last_text:
+        spoken.append(last_text)
+
+    # Keep only lines that haven't been voiced yet (several can be on screen at once: top to bottom).
+    new_lines = []
+    for ln in found:
+        if any(is_same_line(ln["text"], old) for old in spoken + [x["text"] for x in new_lines]):
+            continue
+        new_lines.append(ln)
+    if not new_lines:
+        return {"status": "same", "ocr_ms": ocr_ms, "lines": [], "texts": [x["text"] for x in found]}
+
+    voices = {"arthur": voice_arthur, "male": voice_male, "female": voice_female}
+    for ln in new_lines:
+        ln["role"] = speaker_role(ln["speaker"], ln["gender"])
+        ln["voice"] = voices[ln["role"]] or voice
+
+    async def voice_line(ln: dict) -> dict:
+        if ln["voice"] == "device":  # the phone speaks it with its built-in voice
+            return ln
+        audio = await synthesize(ln["text"], ln["voice"], rate)
+        return {**ln, "audio": base64.b64encode(audio).decode()}
+
+    try:
+        voiced = await asyncio.gather(*(voice_line(ln) for ln in new_lines))
     except Exception as exc:  # noqa: BLE001
         log.exception("TTS failed")
-        return JSONResponse({"error": f"tts: {exc}", "text": text}, status_code=502)
-    t_total = time.perf_counter() - t0
+        return JSONResponse({"error": f"tts: {exc}", "text": new_lines[0]["text"]}, status_code=502)
+    total_ms = round((time.perf_counter() - t0) * 1000)
 
-    log.info("[%s/%s] %s  (ocr %.0f ms, total %.0f ms)", result["speaker"] or "-", role, text, t_ocr * 1000, t_total * 1000)
-    return {**base, "audio": base64.b64encode(audio).decode(), "total_ms": round(t_total * 1000)}
+    for ln in voiced:
+        log.info("[%s/%s] %s  (ocr %d ms, total %d ms)", ln["speaker"] or "-", ln["role"], ln["text"], ocr_ms, total_ms)
+    return {"status": "new", "ocr_ms": ocr_ms, "total_ms": total_ms, "lines": voiced,
+            "texts": [x["text"] for x in found]}
 
 
 # Frontend (must be mounted after the API routes).

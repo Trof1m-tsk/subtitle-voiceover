@@ -12,7 +12,7 @@ const DEFAULTS = {
   rate: 10,
   pitch: 100,           // phone voice pitch, % (lower = deeper)
   volume: 100,
-  interval: 400,
+  interval: 150,
 };
 const STORAGE_KEY = 'subtitle-voiceover:v1';
 
@@ -33,6 +33,12 @@ const TEST_LINES = {
   male: 'Артур, сынок, нам нужно поговорить. Наедине.',
   female: 'Мистер Морган, вы опять с головы до ног в грязи.',
 };
+// Faster polling catches short lines: move old saved values to the new default once.
+if (S.intervalVersion !== 2) {
+  if (S.interval > 200) S.interval = 150;
+  S.intervalVersion = 2;
+  saveSettings();
+}
 // Migrate from the single-voice version.
 if (S.voice && !S.voices.male) {
   S.voices = { arthur: '', male: S.voice, female: '' };
@@ -46,10 +52,10 @@ if (!(S.region.y1 - S.region.y0 >= 0.12) || !(S.region.x1 - S.region.x0 >= 0.2))
 
 // ---------- tuning ----------
 const STRIP_WIDTH = 800;      // px of the rectified strip sent to the backend
-const BLOCK = 8;               // signature = share of bright pixels in BLOCK×BLOCK blocks
+const MASK_STEP = 2;           // signature = binary bright-pixel mask sampled every MASK_STEP px
 const BRIGHT_LUM = 160;        // camera rarely sees TV white as pure 255
-const STABLE_RATIO = 0.25;     // text mask changed less than this vs previous frame => image settled
-const CHANGED_RATIO = 0.3;     // text mask changed more than this vs last sent strip => new subtitle
+const STABLE_RATIO = 0.12;     // mask changed less than this vs previous frame => image settled
+const CHANGED_RATIO = 0.15;    // mask changed more than this vs last sent strip => new subtitle
 const MIN_BRIGHT_RATIO = 0.004; // fewer bright pixels than this => no subtitles, skip
 const HEARTBEAT_MS = 4000;     // safety net: resend at least this often while there is bright text
 const TV_ASPECT = 16 / 9;
@@ -72,7 +78,19 @@ let running = false;
 let inFlight = false;
 let prevSig = null;
 let lastSentSig = null;
-let lastText = '';
+// Lines voiced recently (sent to the server so it skips them). Entries expire, so a line that
+// genuinely repeats later in the game ("Да.") is voiced again.
+let recentTexts = []; // [{ text, t }]
+const RECENT_MS = 20000;
+function rememberTexts(texts) {
+  const now = Date.now();
+  for (const text of texts || []) if (text) recentTexts.push({ text, t: now });
+  recentTexts = recentTexts.filter((r) => now - r.t < RECENT_MS).slice(-12);
+}
+function recentList() {
+  const now = Date.now();
+  return recentTexts.filter((r) => now - r.t < RECENT_MS).map((r) => r.text);
+}
 let wakeLock = null;
 let audioCtx = null, gainNode = null;
 const audioQueue = [];
@@ -81,6 +99,7 @@ let tickTimer = null;
 let sentCount = 0;
 let lastStatus = '';
 let lastSendTime = 0;
+let candidate = null; // { sig, img } newest unsettled frame with new text
 
 function setStatus(text, cls = '') {
   statusEl.textContent = text;
@@ -427,37 +446,50 @@ function captureStrip() {
   return out;
 }
 
-// Text-mask signature: share of bright pixels in every BLOCK×BLOCK block.
-// Subtitles are much brighter than the background, so camera noise barely moves the mask,
-// while a new line moves it a lot, regardless of how long the line is.
+// Text-mask signature: a downscaled binary mask of bright (subtitle) pixels.
+// Two different lines of the same length in the same place still differ pixel by pixel,
+// while camera jitter only moves letters by a pixel or so, which the comparison tolerates.
 function signature(img) {
   const { width: W, height: H, data } = img;
-  const bw = Math.ceil(W / BLOCK), bh = Math.ceil(H / BLOCK);
-  const brightCnt = new Float32Array(bw * bh), cnt = new Uint16Array(bw * bh);
-  let bright = 0, total = 0;
-  for (let y = 0; y < H; y += 2) {
-    const row = Math.floor(y / BLOCK) * bw;
-    for (let x = 0; x < W; x += 2) {
+  const w = Math.ceil(W / MASK_STEP), h = Math.ceil(H / MASK_STEP);
+  const mask = new Uint8Array(w * h);
+  let count = 0;
+  for (let y = 0, my = 0; y < H; y += MASK_STEP, my++) {
+    for (let x = 0, mx = 0; x < W; x += MASK_STEP, mx++) {
       const o = (y * W + x) * 4;
       const lum = 0.299 * data[o] + 0.587 * data[o + 1] + 0.114 * data[o + 2];
-      const b = row + Math.floor(x / BLOCK);
-      cnt[b]++;
-      total++;
-      if (lum > BRIGHT_LUM) { brightCnt[b]++; bright++; }
+      if (lum > BRIGHT_LUM) { mask[my * w + mx] = 1; count++; }
     }
   }
-  const sig = new Float32Array(bw * bh);
-  for (let i = 0; i < sig.length; i++) sig[i] = cnt[i] ? brightCnt[i] / cnt[i] : 0;
-  return { sig, brightRatio: bright / total };
+  return { sig: { mask, w, h, count }, brightRatio: count / (w * h) };
 }
 
-// 0 = same text mask, 1 = completely different. Infinity if not comparable.
+// Share of bright pixels in `a` with no bright pixel of `b` within 1 cell (and vice versa).
+// 0 = same text, ~1 = completely different text. Infinity if not comparable.
 function sigDiff(a, b) {
-  if (!a || !b || a.length !== b.length) return Infinity;
-  let d = 0, sa = 0, sb = 0;
-  for (let i = 0; i < a.length; i++) { d += Math.abs(a[i] - b[i]); sa += a[i]; sb += b[i]; }
-  const norm = Math.max(sa, sb);
-  return norm < 1e-6 ? 0 : d / norm;
+  if (!a || !b || a.w !== b.w || a.h !== b.h) return Infinity;
+  if (!a.count && !b.count) return 0;
+  const unmatched = (p, q) => {
+    let n = 0;
+    const { w, h } = p;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        if (!p.mask[y * w + x]) continue;
+        let found = false;
+        for (let dy = -1; dy <= 1 && !found; dy++) {
+          const yy = y + dy;
+          if (yy < 0 || yy >= h) continue;
+          for (let dx = -1; dx <= 1; dx++) {
+            const xx = x + dx;
+            if (xx >= 0 && xx < w && q.mask[yy * w + xx]) { found = true; break; }
+          }
+        }
+        if (!found) n++;
+      }
+    }
+    return n;
+  };
+  return (unmatched(a, b) + unmatched(b, a)) / (a.count + b.count);
 }
 
 function scheduleTick() {
@@ -486,15 +518,33 @@ function tick() {
       else if (!changed && !heartbeat) wait = inFlight ? 'жду ответ сервера' : 'без изменений';
 
       if (running) {
-        // A new subtitle is captured right away, even while the previous one is still being recognized:
-        // short lines that appear and vanish during a request are no longer lost.
-        const fresh = hasText && stable && changed;
-        const beat = heartbeat && !inFlight && !stripQueue.length;
-        if (fresh || beat) {
+        // 1) A frame with new text that hasn't settled yet is kept as a candidate.
+        // 2) If it settles: send it. If it vanishes or is replaced before settling: send the candidate
+        //    anyway, so lines shown for a fraction of a second are not lost.
+        const fresh = hasText && changed;
+        if (candidate && (!fresh || sigDiff(candidate.sig, sig) > CHANGED_RATIO)) {
+          if (sigDiff(candidate.sig, lastSentSig) > CHANGED_RATIO) {
+            lastSentSig = candidate.sig;
+            captureForSend(candidate.img);
+            wait = 'короткая реплика в очередь';
+          }
+          candidate = null;
+        }
+        const sentDiffNow = sigDiff(sig, lastSentSig);
+        if (hasText && sentDiffNow > CHANGED_RATIO) {
+          if (stable) {
+            lastSentSig = sig;
+            candidate = null;
+            captureForSend(img);
+            wait = 'новая реплика в очередь';
+          } else {
+            candidate = { sig, img };
+          }
+        } else if (heartbeat && !inFlight && !stripQueue.length) {
           lastSentSig = sig;
-          captureForSend();
-          wait = fresh ? 'новая реплика в очередь' : 'контрольная отправка';
-        } else if (!hasText && changed) {
+          captureForSend(img);
+          wait = 'контрольная отправка';
+        } else if (!hasText && sentDiffNow > CHANGED_RATIO) {
           lastSentSig = sig; // text disappeared: remember the empty strip, nothing to send
         }
       }
@@ -515,9 +565,18 @@ const fmtNum = (n) => (Number.isFinite(n) ? n.toFixed(2) : '-');
 const stripQueue = [];
 const MAX_STRIP_QUEUE = 4;
 
-function captureForSend() {
+const snapCanvas = document.createElement('canvas');
+function toJpeg(img) {
+  if (!img) return new Promise((r) => stripCanvas.toBlob(r, 'image/jpeg', 0.85));
+  snapCanvas.width = img.width;
+  snapCanvas.height = img.height;
+  snapCanvas.getContext('2d').putImageData(img, 0, 0);
+  return new Promise((r) => snapCanvas.toBlob(r, 'image/jpeg', 0.85));
+}
+
+function captureForSend(img) {
   lastSendTime = Date.now();
-  const blob = new Promise((r) => stripCanvas.toBlob(r, 'image/jpeg', 0.85)); // snapshot now
+  const blob = toJpeg(img); // snapshot of exactly this frame
   stripQueue.push({ blob, t: Date.now() });
   while (stripQueue.length > MAX_STRIP_QUEUE) stripQueue.shift();
   pumpStrips();
@@ -531,7 +590,7 @@ async function pumpStrips() {
   try {
     const form = new FormData();
     form.append('image', await item.blob, 'strip.jpg');
-    form.append('last_text', lastText);
+    form.append('recent', JSON.stringify(recentList()));
     for (const role of Object.keys(ROLES)) form.append('voice_' + role, S.voices[role] || 'device');
     form.append('rate', rateParam());
     handleResult(await api('api/frame', form), item.t);
@@ -551,17 +610,20 @@ function sendStrip() {
 function handleResult(data, seenAt = Date.now()) {
   lastStatus = { empty: 'субтитров не видно', same: 'та же реплика', new: 'новая реплика' }[data.status] || data.status;
   if (data.status === 'empty') {
-    lastText = '';
     addLog({ note: `распознавание: субтитров не видно (${data.ocr_ms} мс)` });
     return;
   }
-  if (data.status === 'same') { lastText = data.text; return; }
-  if (data.status === 'new') {
-    lastText = data.text;
-    addLog(data);
-    if (data.audio) enqueueAudio(data.audio, seenAt, data.text);
-    else enqueueSpeech(data.text, data.role, seenAt);
-  }
+  // Everything visible on screen counts as heard, so the next frame won't voice it again.
+  rememberTexts(data.texts);
+  if (data.status !== 'new') return;
+  // Several lines can be on screen at once (e.g. Arthur and Susan): voice them top to bottom.
+  const lines = data.lines || (data.text ? [data] : []);
+  lines.forEach((ln, i) => {
+    rememberTexts([ln.text]);
+    addLog({ ...ln, ocr_ms: data.ocr_ms, total_ms: i === 0 ? data.total_ms : undefined });
+    if (ln.audio) enqueueAudio(ln.audio, seenAt, ln.text);
+    else enqueueSpeech(ln.text, ln.role, seenAt);
+  });
 }
 
 function addLog({ speaker, role, text, error, note, ocr_ms, total_ms }) {
@@ -720,7 +782,7 @@ btnCamera.addEventListener('click', () => { ensureAudio(); startCamera(); });
 $('btnNow').addEventListener('click', () => {
   ensureAudio();
   if (!stream) return;
-  lastText = '';
+  recentTexts = [];
   addLog({ note: 'отправляю полосу вручную…' });
   sendStrip();
 });
@@ -730,7 +792,7 @@ btnStart.addEventListener('click', () => {
   running = !running;
   if (running) {
     lastSentSig = null;
-    lastText = '';
+    recentTexts = [];
     requestWakeLock();
     btnStart.textContent = 'Стоп';
     setStatus('озвучиваю', 'running');
