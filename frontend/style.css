@@ -1,0 +1,69 @@
+:root {
+  color-scheme: dark;
+  --bg: #111;
+  --fg: #eee;
+  --muted: #999;
+  --accent: #ffcc00;
+  --ok: #3ddc84;
+  --err: #ff5c5c;
+  font-family: -apple-system, system-ui, sans-serif;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  padding: env(safe-area-inset-top) 12px 24px;
+  background: var(--bg);
+  color: var(--fg);
+}
+
+header { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 0; }
+h1 { font-size: 18px; margin: 0; }
+h2 { font-size: 15px; margin: 16px 0 8px; }
+
+.status { font-size: 13px; color: var(--muted); }
+.status.running { color: var(--ok); }
+.status.error { color: var(--err); }
+
+.stage {
+  position: relative;
+  width: 100%;
+  background: #000;
+  border-radius: 8px;
+  overflow: hidden;
+  min-height: 180px;
+}
+.stage video { display: block; width: 100%; height: auto; }
+.stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; }
+.stage .big { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); }
+
+.hint { font-size: 13px; color: var(--muted); margin: 6px 0; }
+
+.preview canvas { width: 100%; background: #000; border-radius: 6px; image-rendering: auto; }
+.stats { font: 12px ui-monospace, monospace; color: var(--muted); min-height: 1.2em; }
+
+fieldset { border: 1px solid #333; border-radius: 8px; margin: 10px 0; padding: 8px 10px; }
+legend { color: var(--muted); font-size: 13px; }
+label { display: grid; grid-template-columns: 90px 1fr 48px; align-items: center; gap: 8px; font-size: 14px; margin: 6px 0; }
+label select { grid-column: span 2; }
+output { font: 12px ui-monospace, monospace; text-align: right; color: var(--muted); }
+
+button {
+  font: inherit;
+  padding: 10px 14px;
+  border-radius: 8px;
+  border: 1px solid #444;
+  background: #222;
+  color: var(--fg);
+}
+button:disabled { opacity: 0.4; }
+button.primary { background: var(--accent); color: #000; border: none; font-weight: 600; }
+button.big { font-size: 17px; padding: 14px 22px; }
+.buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+
+.log { margin: 0; padding-left: 22px; font-size: 14px; }
+.log li { margin: 4px 0; }
+.log .speaker { color: var(--accent); }
+.log .meta { color: var(--muted); font-size: 11px; margin-left: 6px; }
+.log .error { color: var(--err); }

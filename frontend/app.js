@@ -1,0 +1,421 @@
+import { squareToQuad, rectify, regionBounds } from './homography.js';
+
+// ---------- settings (persisted per browser) ----------
+const DEFAULTS = {
+  corners: [[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9]], // normalized video coords
+  region: { x0: 0.12, x1: 0.88, y0: 0.80, y1: 0.97 },          // normalized TV coords
+  voice: 'ru-RU-DmitryNeural',
+  rate: 10,
+  volume: 100,
+  interval: 400,
+};
+const STORAGE_KEY = 'subtitle-voiceover:v1';
+
+function loadSettings() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) return { ...structuredClone(DEFAULTS), ...JSON.parse(raw) };
+  } catch { /* storage unavailable */ }
+  return structuredClone(DEFAULTS);
+}
+function saveSettings() {
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(S)); } catch { /* ignore */ }
+}
+const S = loadSettings();
+
+// ---------- tuning ----------
+const STRIP_WIDTH = 800;      // px of the rectified strip sent to the backend
+const SIG_STEP = 4;           // signature sampling step (px)
+const CHANGED_THRESHOLD = 4;  // mean abs diff vs last sent strip => "subtitle changed"
+const STABLE_THRESHOLD = 3;   // mean abs diff vs previous frame => "image settled"
+const MIN_BRIGHT_RATIO = 0.004; // fewer bright pixels than this => no subtitles, skip
+const TV_ASPECT = 16 / 9;
+
+// ---------- elements ----------
+const $ = (id) => document.getElementById(id);
+const video = $('video'), overlay = $('overlay'), stripCanvas = $('strip');
+const statusEl = $('status'), statsEl = $('stats'), logEl = $('log');
+const btnCamera = $('btnCamera'), btnStart = $('btnStart'), btnTest = $('btnTest');
+const btnLock = $('btnLock'), btnReset = $('btnReset');
+
+const cropCanvas = document.createElement('canvas');
+const cropCtx = cropCanvas.getContext('2d', { willReadFrequently: true });
+const stripCtx = stripCanvas.getContext('2d', { willReadFrequently: true });
+const overlayCtx = overlay.getContext('2d');
+
+// ---------- state ----------
+let stream = null;
+let running = false;
+let inFlight = false;
+let prevSig = null;
+let lastSentSig = null;
+let lastText = '';
+let wakeLock = null;
+let audioCtx = null, gainNode = null;
+const audioQueue = [];
+let playing = false;
+let tickTimer = null;
+let sentCount = 0;
+
+function setStatus(text, cls = '') {
+  statusEl.textContent = text;
+  statusEl.className = 'status ' + cls;
+}
+
+// ---------- controls ----------
+function bindRange(id, get, set, fmt) {
+  const input = $(id), out = input.parentElement.querySelector('output');
+  input.value = get();
+  out.textContent = fmt(get());
+  input.addEventListener('input', () => {
+    set(Number(input.value));
+    out.textContent = fmt(Number(input.value));
+    saveSettings();
+    drawOverlay();
+  });
+}
+const pct = (v) => `${Math.round(v)}%`;
+bindRange('sx0', () => S.region.x0 * 100, (v) => { S.region.x0 = v / 100; }, pct);
+bindRange('sx1', () => S.region.x1 * 100, (v) => { S.region.x1 = v / 100; }, pct);
+bindRange('sy0', () => S.region.y0 * 100, (v) => { S.region.y0 = Math.min(v / 100, S.region.y1 - 0.01); }, pct);
+bindRange('sy1', () => S.region.y1 * 100, (v) => { S.region.y1 = Math.max(v / 100, S.region.y0 + 0.01); }, pct);
+bindRange('rate', () => S.rate, (v) => { S.rate = v; }, (v) => `${v > 0 ? '+' : ''}${v}%`);
+bindRange('volume', () => S.volume, (v) => { S.volume = v; if (gainNode) gainNode.gain.value = v / 100; }, (v) => `${v}%`);
+bindRange('interval', () => S.interval, (v) => { S.interval = v; }, (v) => `${v}`);
+$('voice').value = S.voice;
+$('voice').addEventListener('change', (e) => { S.voice = e.target.value; saveSettings(); });
+
+const rateParam = () => `${S.rate >= 0 ? '+' : ''}${S.rate}%`;
+
+// ---------- camera ----------
+async function startCamera() {
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+    });
+  } catch (err) {
+    setStatus('нет доступа к камере: ' + err.message, 'error');
+    return;
+  }
+  video.srcObject = stream;
+  await video.play().catch(() => {});
+  await new Promise((r) => (video.videoWidth ? r() : video.addEventListener('loadedmetadata', r, { once: true })));
+  btnCamera.hidden = true;
+  btnStart.disabled = false;
+  const s = stream.getVideoTracks()[0].getSettings();
+  setStatus(`камера ${s.width}×${s.height}`);
+  resizeOverlay();
+  scheduleTick();
+}
+
+btnLock.addEventListener('click', async () => {
+  const track = stream?.getVideoTracks()[0];
+  if (!track) return;
+  const caps = track.getCapabilities ? track.getCapabilities() : {};
+  const advanced = [];
+  if (caps.exposureMode?.includes('manual')) advanced.push({ exposureMode: 'manual' });
+  if (caps.focusMode?.includes('manual')) advanced.push({ focusMode: 'manual' });
+  if (caps.whiteBalanceMode?.includes('manual')) advanced.push({ whiteBalanceMode: 'manual' });
+  if (!advanced.length) {
+    setStatus('браузер не даёт зафиксировать экспозицию', 'error');
+    return;
+  }
+  try {
+    await track.applyConstraints({ advanced });
+    setStatus('экспозиция и фокус зафиксированы');
+  } catch (err) {
+    setStatus('не удалось: ' + err.message, 'error');
+  }
+});
+
+// ---------- overlay & corner dragging ----------
+function resizeOverlay() {
+  const dpr = window.devicePixelRatio || 1;
+  overlay.width = overlay.clientWidth * dpr;
+  overlay.height = overlay.clientHeight * dpr;
+  drawOverlay();
+}
+new ResizeObserver(resizeOverlay).observe($('stage'));
+
+function drawOverlay() {
+  const ctx = overlayCtx, W = overlay.width, H = overlay.height;
+  ctx.clearRect(0, 0, W, H);
+  if (!stream) return;
+  const pts = S.corners.map(([x, y]) => [x * W, y * H]);
+  const dpr = window.devicePixelRatio || 1;
+
+  ctx.lineWidth = 2 * dpr;
+  ctx.strokeStyle = '#ffcc00';
+  ctx.beginPath();
+  pts.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+  ctx.closePath();
+  ctx.stroke();
+
+  const map = squareToQuad(pts);
+  const r = S.region;
+  const box = [map(r.x0, r.y0), map(r.x1, r.y0), map(r.x1, r.y1), map(r.x0, r.y1)];
+  ctx.strokeStyle = '#3ddc84';
+  ctx.beginPath();
+  box.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+  ctx.closePath();
+  ctx.stroke();
+
+  ctx.fillStyle = 'rgba(255, 204, 0, 0.85)';
+  for (const [x, y] of pts) {
+    ctx.beginPath();
+    ctx.arc(x, y, 12 * dpr, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+let dragIndex = -1;
+overlay.addEventListener('pointerdown', (e) => {
+  if (!stream) return;
+  const rect = overlay.getBoundingClientRect();
+  const px = (e.clientX - rect.left) / rect.width, py = (e.clientY - rect.top) / rect.height;
+  let best = -1, bestD = Infinity;
+  S.corners.forEach(([x, y], i) => {
+    const d = Math.hypot((x - px) * rect.width, (y - py) * rect.height);
+    if (d < bestD) { bestD = d; best = i; }
+  });
+  if (bestD < 60) {
+    dragIndex = best;
+    overlay.setPointerCapture(e.pointerId);
+  }
+});
+overlay.addEventListener('pointermove', (e) => {
+  if (dragIndex < 0) return;
+  const rect = overlay.getBoundingClientRect();
+  const clamp = (v) => Math.min(1, Math.max(0, v));
+  S.corners[dragIndex] = [clamp((e.clientX - rect.left) / rect.width), clamp((e.clientY - rect.top) / rect.height)];
+  drawOverlay();
+});
+const endDrag = () => { if (dragIndex >= 0) { dragIndex = -1; saveSettings(); } };
+overlay.addEventListener('pointerup', endDrag);
+overlay.addEventListener('pointercancel', endDrag);
+
+btnReset.addEventListener('click', () => {
+  S.corners = structuredClone(DEFAULTS.corners);
+  saveSettings();
+  drawOverlay();
+});
+
+// ---------- frame processing ----------
+function captureStrip() {
+  const vw = video.videoWidth, vh = video.videoHeight;
+  if (!vw || !vh) return null;
+  const map = squareToQuad(S.corners.map(([x, y]) => [x * vw, y * vh]));
+  const r = S.region;
+
+  const b = regionBounds(map, r, vw, vh);
+  if (cropCanvas.width !== b.w || cropCanvas.height !== b.h) {
+    cropCanvas.width = b.w;
+    cropCanvas.height = b.h;
+  }
+  cropCtx.drawImage(video, b.x, b.y, b.w, b.h, 0, 0, b.w, b.h);
+  const src = cropCtx.getImageData(0, 0, b.w, b.h);
+
+  const outH = Math.max(16, Math.round(STRIP_WIDTH * ((r.y1 - r.y0) / (r.x1 - r.x0)) / TV_ASPECT));
+  if (stripCanvas.width !== STRIP_WIDTH || stripCanvas.height !== outH) {
+    stripCanvas.width = STRIP_WIDTH;
+    stripCanvas.height = outH;
+  }
+  const out = stripCtx.createImageData(STRIP_WIDTH, outH);
+  rectify(src, b.x, b.y, map, r, out);
+  stripCtx.putImageData(out, 0, 0);
+  return out;
+}
+
+// Coarse grayscale signature + share of bright pixels (subtitle text is usually white).
+function signature(img) {
+  const { width: W, height: H, data } = img;
+  const sig = [];
+  let bright = 0;
+  for (let y = 0; y < H; y += SIG_STEP) {
+    for (let x = 0; x < W; x += SIG_STEP) {
+      const o = (y * W + x) * 4;
+      const lum = 0.299 * data[o] + 0.587 * data[o + 1] + 0.114 * data[o + 2];
+      sig.push(lum);
+      if (lum > 190) bright++;
+    }
+  }
+  return { sig, brightRatio: bright / sig.length };
+}
+
+function sigDiff(a, b) {
+  if (!a || !b || a.length !== b.length) return Infinity;
+  let s = 0;
+  for (let i = 0; i < a.length; i++) s += Math.abs(a[i] - b[i]);
+  return s / a.length;
+}
+
+function scheduleTick() {
+  clearTimeout(tickTimer);
+  tickTimer = setTimeout(tick, running ? S.interval : 500);
+}
+
+function tick() {
+  try {
+    const img = captureStrip();
+    if (img) {
+      const { sig, brightRatio } = signature(img);
+      const frameDiff = sigDiff(sig, prevSig);
+      const sentDiff = sigDiff(sig, lastSentSig);
+      prevSig = sig;
+      statsEl.textContent =
+        `Δкадр ${fmtNum(frameDiff)} · Δотпр ${fmtNum(sentDiff)} · светлых ${(brightRatio * 100).toFixed(1)}% · запросов ${sentCount}`;
+
+      if (running && !inFlight && frameDiff < STABLE_THRESHOLD && sentDiff > CHANGED_THRESHOLD) {
+        lastSentSig = sig;
+        if (brightRatio >= MIN_BRIGHT_RATIO) sendStrip();
+      }
+    }
+  } catch (err) {
+    console.error(err);
+  }
+  scheduleTick();
+}
+const fmtNum = (n) => (Number.isFinite(n) ? n.toFixed(1) : '-');
+
+async function sendStrip() {
+  inFlight = true;
+  sentCount++;
+  try {
+    const blob = await new Promise((r) => stripCanvas.toBlob(r, 'image/jpeg', 0.85));
+    const form = new FormData();
+    form.append('image', blob, 'strip.jpg');
+    form.append('last_text', lastText);
+    form.append('voice', S.voice);
+    form.append('rate', rateParam());
+    const res = await fetch('api/frame', { method: 'POST', body: form });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || res.statusText);
+    handleResult(data);
+  } catch (err) {
+    addLog({ error: err.message });
+  } finally {
+    inFlight = false;
+  }
+}
+
+function handleResult(data) {
+  if (data.status === 'empty') { lastText = ''; return; }
+  if (data.status === 'same') { lastText = data.text; return; }
+  if (data.status === 'new') {
+    lastText = data.text;
+    addLog(data);
+    enqueueAudio(data.audio);
+  }
+}
+
+function addLog({ speaker, text, error, ocr_ms, total_ms }) {
+  const li = document.createElement('li');
+  if (error) {
+    li.innerHTML = `<span class="error"></span>`;
+    li.firstChild.textContent = 'Ошибка: ' + error;
+  } else {
+    if (speaker) {
+      const sp = document.createElement('span');
+      sp.className = 'speaker';
+      sp.textContent = speaker + ': ';
+      li.append(sp);
+    }
+    li.append(document.createTextNode(text));
+    if (total_ms) {
+      const meta = document.createElement('span');
+      meta.className = 'meta';
+      meta.textContent = `${ocr_ms} / ${total_ms} мс`;
+      li.append(meta);
+    }
+  }
+  logEl.prepend(li);
+  while (logEl.children.length > 50) logEl.lastChild.remove();
+}
+
+// ---------- audio ----------
+function ensureAudio() {
+  // Must be called from a user gesture (iOS unlocks audio only on tap).
+  if (!audioCtx) {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    gainNode = audioCtx.createGain();
+    gainNode.gain.value = S.volume / 100;
+    gainNode.connect(audioCtx.destination);
+  }
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+}
+
+function enqueueAudio(b64) {
+  if (!audioCtx || !b64) return;
+  const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+  audioQueue.push(bytes.buffer);
+  // Never fall behind: keep only the newest pending line.
+  while (audioQueue.length > 1) audioQueue.shift();
+  if (!playing) playNext();
+}
+
+async function playNext() {
+  const buf = audioQueue.shift();
+  if (!buf) { playing = false; return; }
+  playing = true;
+  try {
+    const audio = await audioCtx.decodeAudioData(buf);
+    const src = audioCtx.createBufferSource();
+    src.buffer = audio;
+    src.connect(gainNode);
+    src.onended = playNext;
+    src.start();
+  } catch (err) {
+    addLog({ error: 'аудио: ' + err.message });
+    playNext();
+  }
+}
+
+btnTest.addEventListener('click', async () => {
+  ensureAudio();
+  const form = new FormData();
+  form.append('text', 'Артур, нам нужно поговорить. Проверка звука.');
+  form.append('voice', S.voice);
+  form.append('rate', rateParam());
+  try {
+    const res = await fetch('api/tts', { method: 'POST', body: form });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || data.detail || res.statusText);
+    enqueueAudio(data.audio);
+  } catch (err) {
+    addLog({ error: err.message });
+  }
+});
+
+// ---------- wake lock ----------
+async function requestWakeLock() {
+  try {
+    if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen');
+  } catch { /* not critical */ }
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && running) requestWakeLock();
+});
+
+// ---------- start / stop ----------
+btnCamera.addEventListener('click', () => { ensureAudio(); startCamera(); });
+
+btnStart.addEventListener('click', () => {
+  ensureAudio();
+  running = !running;
+  if (running) {
+    lastSentSig = null;
+    lastText = '';
+    requestWakeLock();
+    btnStart.textContent = 'Стоп';
+    setStatus('озвучиваю', 'running');
+  } else {
+    wakeLock?.release().catch(() => {});
+    wakeLock = null;
+    btnStart.textContent = 'Старт';
+    setStatus('пауза');
+  }
+  scheduleTick();
+});
+
+drawOverlay();

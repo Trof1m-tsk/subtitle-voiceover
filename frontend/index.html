@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#111111">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icon.svg">
+  <link rel="apple-touch-icon" href="icon.svg">
+  <link rel="stylesheet" href="style.css">
+  <title>Озвучка субтитров</title>
+</head>
+<body>
+  <header>
+    <h1>Озвучка субтитров</h1>
+    <span id="status" class="status">камера выключена</span>
+  </header>
+
+  <section id="stage" class="stage">
+    <video id="video" playsinline muted autoplay></video>
+    <canvas id="overlay"></canvas>
+    <button id="btnCamera" class="big">Включить камеру</button>
+  </section>
+
+  <p class="hint">Перетащи 4 жёлтых уголка на углы телевизора. Зелёная рамка: где ищем субтитры.</p>
+
+  <section class="preview">
+    <canvas id="strip"></canvas>
+    <div id="stats" class="stats"></div>
+  </section>
+
+  <section class="controls">
+    <fieldset>
+      <legend>Область субтитров (% экрана ТВ)</legend>
+      <label>Слева <input type="range" id="sx0" min="0" max="50" step="1"><output></output></label>
+      <label>Справа <input type="range" id="sx1" min="50" max="100" step="1"><output></output></label>
+      <label>Сверху <input type="range" id="sy0" min="50" max="99" step="1"><output></output></label>
+      <label>Снизу <input type="range" id="sy1" min="51" max="100" step="1"><output></output></label>
+    </fieldset>
+
+    <fieldset>
+      <legend>Голос</legend>
+      <label>Голос
+        <select id="voice">
+          <option value="ru-RU-DmitryNeural">Дмитрий (м)</option>
+          <option value="ru-RU-SvetlanaNeural">Светлана (ж)</option>
+        </select>
+      </label>
+      <label>Скорость <input type="range" id="rate" min="-20" max="60" step="5"><output></output></label>
+      <label>Громкость <input type="range" id="volume" min="0" max="200" step="10"><output></output></label>
+      <label>Опрос, мс <input type="range" id="interval" min="200" max="1500" step="100"><output></output></label>
+    </fieldset>
+
+    <div class="buttons">
+      <button id="btnStart" class="big primary" disabled>Старт</button>
+      <button id="btnTest">Тест звука</button>
+      <button id="btnLock">Зафиксировать экспозицию</button>
+      <button id="btnReset">Сбросить уголки</button>
+    </div>
+  </section>
+
+  <section>
+    <h2>Реплики</h2>
+    <ol id="log" class="log" reversed></ol>
+  </section>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>
