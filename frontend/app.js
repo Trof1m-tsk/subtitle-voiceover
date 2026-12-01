@@ -87,6 +87,28 @@ $('voice').addEventListener('change', (e) => { S.voice = e.target.value; saveSet
 
 const rateParam = () => `${S.rate >= 0 ? '+' : ''}${S.rate}%`;
 
+// ---------- API with access token ----------
+const TOKEN_KEY = 'subtitle-voiceover:token';
+let accessToken = '';
+try { accessToken = localStorage.getItem(TOKEN_KEY) || ''; } catch { /* ignore */ }
+
+async function api(path, form) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const res = await fetch(path, { method: 'POST', body: form, headers: { 'X-Access-Token': accessToken } });
+    if (res.status === 401 && attempt === 0) {
+      const t = window.prompt('Пароль доступа к озвучке:');
+      if (!t) throw new Error('нужен пароль');
+      accessToken = t.trim();
+      try { localStorage.setItem(TOKEN_KEY, accessToken); } catch { /* ignore */ }
+      continue;
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || data.detail || res.statusText);
+    return data;
+  }
+  throw new Error('неверный пароль');
+}
+
 // ---------- camera ----------
 async function startCamera() {
   try {
@@ -288,10 +310,7 @@ async function sendStrip() {
     form.append('last_text', lastText);
     form.append('voice', S.voice);
     form.append('rate', rateParam());
-    const res = await fetch('api/frame', { method: 'POST', body: form });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || res.statusText);
-    handleResult(data);
+    handleResult(await api('api/frame', form));
   } catch (err) {
     addLog({ error: err.message });
   } finally {
@@ -378,10 +397,7 @@ btnTest.addEventListener('click', async () => {
   form.append('voice', S.voice);
   form.append('rate', rateParam());
   try {
-    const res = await fetch('api/tts', { method: 'POST', body: form });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || data.detail || res.statusText);
-    enqueueAudio(data.audio);
+    enqueueAudio((await api('api/tts', form)).audio);
   } catch (err) {
     addLog({ error: err.message });
   }

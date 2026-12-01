@@ -48,6 +48,28 @@ cloudflared tunnel --url http://localhost:8000
 Cloudflared выдаст адрес вида `https://xxxx.trycloudflare.com`: открыть его на телефоне.
 На iPhone: «Поделиться → На экран "Домой"», и приложение будет открываться на весь экран.
 
+## Деплой на Fly.io (GitHub Actions)
+
+Каждый push в `main` автоматически деплоит приложение (`.github/workflows/deploy.yml`).
+Адрес: `https://<app>.fly.dev`, где `<app>` это имя из `fly.toml`.
+
+Разовая настройка:
+
+```bash
+brew install flyctl
+fly auth login
+fly apps create subtitle-voiceover-trof1m        # если имя занято, поменяй его и в fly.toml
+fly secrets set --app subtitle-voiceover-trof1m \
+  ANTHROPIC_API_KEY=sk-ant-... \
+  ACCESS_TOKEN=придумай-пароль
+fly tokens create deploy --app subtitle-voiceover-trof1m | gh secret set FLY_API_TOKEN
+```
+
+`ACCESS_TOKEN` защищает API: без него любой, кто узнает ссылку, тратил бы твой ключ Claude.
+Приложение спросит пароль один раз и запомнит его в браузере.
+
+Машина засыпает при простое и просыпается на первый запрос (1-2 секунды), так что в месяц это центы.
+
 ## Использование
 
 1. «Включить камеру», разрешить доступ.

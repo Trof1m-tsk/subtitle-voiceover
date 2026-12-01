@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import difflib
+import hmac
 import json
 import logging
 import os
@@ -22,7 +23,7 @@ from pathlib import Path
 import edge_tts
 from anthropic import AsyncAnthropic
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, Form, UploadFile
+from fastapi import FastAPI, File, Form, Request, UploadFile
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -31,12 +32,24 @@ load_dotenv(Path(__file__).parent / ".env")
 MODEL = os.getenv("OCR_MODEL", "claude-haiku-4-5")
 DEFAULT_VOICE = os.getenv("TTS_VOICE", "ru-RU-DmitryNeural")
 SAME_LINE_RATIO = float(os.getenv("SAME_LINE_RATIO", "0.85"))
+# If set, every /api/* call (except health) must send header X-Access-Token with this value.
+ACCESS_TOKEN = os.getenv("ACCESS_TOKEN", "")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("voiceover")
 
 client = AsyncAnthropic()  # reads ANTHROPIC_API_KEY
 app = FastAPI(title="Subtitle voice-over")
+
+
+@app.middleware("http")
+async def require_access_token(request: Request, call_next):
+    path = request.url.path
+    if ACCESS_TOKEN and path.startswith("/api/") and path != "/api/health":
+        given = request.headers.get("x-access-token", "")
+        if not hmac.compare_digest(given.encode(), ACCESS_TOKEN.encode()):
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+    return await call_next(request)
 
 OCR_PROMPT = """На изображении полоса с экрана телевизора, снятая камерой телефона.
 В ней могут быть субтитры видеоигры на русском языке (обычно белый текст).
