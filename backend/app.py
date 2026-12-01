@@ -125,6 +125,7 @@ async def ocr(image_bytes: bytes, media_type: str) -> dict:
         ],
     )
     raw = "".join(block.text for block in resp.content if block.type == "text")
+    log.info("OCR raw: %s", raw.replace("\n", " ")[:300])
     return parse_ocr_json(raw)
 
 

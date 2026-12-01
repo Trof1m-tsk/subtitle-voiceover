@@ -6,6 +6,7 @@ const DEFAULTS = {
   region: { x0: 0.12, x1: 0.88, y0: 0.80, y1: 0.97 },          // normalized TV coords
   voice: 'device',      // 'device' = phone's built-in speech synthesis, otherwise a server voice
   deviceVoice: '',      // name of the phone voice (empty = best Russian voice found)
+  deviceVoiceChosen: false,
   rate: 10,
   volume: 100,
   interval: 400,
@@ -57,6 +58,7 @@ const audioQueue = [];
 let playing = false;
 let tickTimer = null;
 let sentCount = 0;
+let lastStatus = '';
 
 function setStatus(text, cls = '') {
   statusEl.textContent = text;
@@ -85,7 +87,11 @@ bindRange('volume', () => S.volume, (v) => { S.volume = v; if (gainNode) gainNod
 bindRange('interval', () => S.interval, (v) => { S.interval = v; }, (v) => `${v}`);
 $('voice').value = S.voice;
 $('voice').addEventListener('change', (e) => { S.voice = e.target.value; saveSettings(); updateVoiceRow(); });
-$('deviceVoice').addEventListener('change', (e) => { S.deviceVoice = e.target.value; saveSettings(); });
+$('deviceVoice').addEventListener('change', (e) => {
+  S.deviceVoice = e.target.value;
+  S.deviceVoiceChosen = true; // user picked it explicitly: don't auto-switch to an enhanced voice
+  saveSettings();
+});
 
 function updateVoiceRow() {
   $('deviceVoiceRow').hidden = S.voice !== 'device';
@@ -104,12 +110,14 @@ function fillDeviceVoices() {
     sel.append(new Option('русских голосов нет', ''));
     return;
   }
-  // Enhanced/premium voices sound noticeably better: put them first.
-  const score = (v) => (/enhanced|premium|улучш/i.test(v.name) ? 0 : 1);
-  voices.sort((a, b) => score(a) - score(b));
-  for (const v of voices) sel.append(new Option(v.name, v.name));
-  if (!voices.some((v) => v.name === S.deviceVoice)) S.deviceVoice = voices[0].name;
+  // Enhanced/premium voices sound noticeably better: put them first and pick one by default.
+  const isGood = (v) => /enhanced|premium|улучш|высок/i.test(v.name) || (v.voiceURI || '').includes('.enhanced') || (v.voiceURI || '').includes('.premium');
+  voices.sort((a, b) => Number(isGood(b)) - Number(isGood(a)));
+  for (const v of voices) sel.append(new Option(isGood(v) ? `★ ${v.name}` : v.name, v.name));
+  const saved = voices.find((v) => v.name === S.deviceVoice);
+  if (!saved || (!S.deviceVoiceChosen && !isGood(saved))) S.deviceVoice = voices[0].name;
   sel.value = S.deviceVoice;
+  saveSettings();
 }
 if ('speechSynthesis' in window) {
   fillDeviceVoices();
@@ -117,15 +125,18 @@ if ('speechSynthesis' in window) {
 }
 updateVoiceRow();
 
-// A server voice is useless if the server can't synthesize: fall back to the phone voice.
+// Server voices only make sense when the server can synthesize (Azure configured, or local edge-tts).
+// Otherwise hide them and use the phone voice.
 fetch('api/health').then((r) => r.json()).then((h) => {
   const onServer = !['localhost', '127.0.0.1'].includes(location.hostname);
-  if (h.tts !== 'azure' && onServer && S.voice !== 'device') {
+  if (h.tts === 'azure' || !onServer) return;
+  for (const opt of [...$('voice').options]) if (opt.value !== 'device') opt.remove();
+  if (S.voice !== 'device') {
     S.voice = 'device';
-    $('voice').value = 'device';
     saveSettings();
-    updateVoiceRow();
   }
+  $('voice').value = 'device';
+  updateVoiceRow();
 }).catch(() => {});
 
 const rateParam = () => `${S.rate >= 0 ? '+' : ''}${S.rate}%`;
@@ -302,7 +313,7 @@ function signature(img) {
       const o = (y * W + x) * 4;
       const lum = 0.299 * data[o] + 0.587 * data[o + 1] + 0.114 * data[o + 2];
       sig.push(lum);
-      if (lum > 190) bright++;
+      if (lum > 160) bright++; // camera rarely sees TV white as pure 255
     }
   }
   return { sig, brightRatio: bright / sig.length };
@@ -328,13 +339,21 @@ function tick() {
       const frameDiff = sigDiff(sig, prevSig);
       const sentDiff = sigDiff(sig, lastSentSig);
       prevSig = sig;
-      statsEl.textContent =
-        `Δкадр ${fmtNum(frameDiff)} · Δотпр ${fmtNum(sentDiff)} · светлых ${(brightRatio * 100).toFixed(1)}% · запросов ${sentCount}`;
+      let wait = '';
+      if (!running) wait = 'не запущено';
+      else if (inFlight) wait = 'жду ответ сервера';
+      else if (frameDiff >= STABLE_THRESHOLD) wait = 'картинка ещё меняется';
+      else if (sentDiff <= CHANGED_THRESHOLD) wait = 'без изменений';
+      else if (brightRatio < MIN_BRIGHT_RATIO) wait = 'нет светлого текста';
 
       if (running && !inFlight && frameDiff < STABLE_THRESHOLD && sentDiff > CHANGED_THRESHOLD) {
         lastSentSig = sig;
-        if (brightRatio >= MIN_BRIGHT_RATIO) sendStrip();
+        if (brightRatio >= MIN_BRIGHT_RATIO) { sendStrip(); wait = 'отправляю'; }
       }
+      statsEl.textContent =
+        `Δкадр ${fmtNum(frameDiff)} (<${STABLE_THRESHOLD}) · Δотпр ${fmtNum(sentDiff)} (>${CHANGED_THRESHOLD}) · ` +
+        `светлых ${(brightRatio * 100).toFixed(2)}% (≥${MIN_BRIGHT_RATIO * 100}) · запросов ${sentCount} · ${wait}` +
+        (lastStatus ? ` · ответ: ${lastStatus}` : '');
     }
   } catch (err) {
     console.error(err);
@@ -362,7 +381,12 @@ async function sendStrip() {
 }
 
 function handleResult(data) {
-  if (data.status === 'empty') { lastText = ''; return; }
+  lastStatus = { empty: 'субтитров не видно', same: 'та же реплика', new: 'новая реплика' }[data.status] || data.status;
+  if (data.status === 'empty') {
+    lastText = '';
+    addLog({ note: `распознавание: субтитров не видно (${data.ocr_ms} мс)` });
+    return;
+  }
   if (data.status === 'same') { lastText = data.text; return; }
   if (data.status === 'new') {
     lastText = data.text;
@@ -372,9 +396,12 @@ function handleResult(data) {
   }
 }
 
-function addLog({ speaker, text, error, ocr_ms, total_ms }) {
+function addLog({ speaker, text, error, note, ocr_ms, total_ms }) {
   const li = document.createElement('li');
-  if (error) {
+  if (note) {
+    li.className = 'note';
+    li.textContent = note;
+  } else if (error) {
     li.innerHTML = `<span class="error"></span>`;
     li.firstChild.textContent = 'Ошибка: ' + error;
   } else {
@@ -502,6 +529,16 @@ document.addEventListener('visibilitychange', () => {
 
 // ---------- start / stop ----------
 btnCamera.addEventListener('click', () => { ensureAudio(); startCamera(); });
+
+// Sends the current strip right away, bypassing the change detector (for debugging).
+$('btnNow').addEventListener('click', () => {
+  ensureAudio();
+  if (!stream) return;
+  if (inFlight) { addLog({ note: 'ещё жду прошлый ответ' }); return; }
+  lastText = '';
+  addLog({ note: 'отправляю полосу вручную…' });
+  sendStrip();
+});
 
 btnStart.addEventListener('click', () => {
   ensureAudio();

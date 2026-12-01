@@ -68,3 +68,4 @@ button.big { font-size: 17px; padding: 14px 22px; }
 .log .speaker { color: var(--accent); }
 .log .meta { color: var(--muted); font-size: 11px; margin-left: 6px; }
 .log .error { color: var(--err); }
+.log .note { color: var(--muted); font-size: 12px; }
