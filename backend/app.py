@@ -20,7 +20,10 @@ import re
 import time
 from pathlib import Path
 
+from xml.sax.saxutils import escape as xml_escape
+
 import edge_tts
+import httpx
 from anthropic import AsyncAnthropic
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, Request, UploadFile
@@ -34,11 +37,16 @@ DEFAULT_VOICE = os.getenv("TTS_VOICE", "ru-RU-DmitryNeural")
 SAME_LINE_RATIO = float(os.getenv("SAME_LINE_RATIO", "0.85"))
 # If set, every /api/* call (except health) must send header X-Access-Token with this value.
 ACCESS_TOKEN = os.getenv("ACCESS_TOKEN", "")
+# Official Azure Speech (same neural voices as edge-tts). Needed on servers: Microsoft blocks
+# the free edge-tts endpoint for datacenter IPs.
+AZURE_SPEECH_KEY = os.getenv("AZURE_SPEECH_KEY", "")
+AZURE_SPEECH_REGION = os.getenv("AZURE_SPEECH_REGION", "westeurope")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("voiceover")
 
 client = AsyncAnthropic()  # reads ANTHROPIC_API_KEY
+http = httpx.AsyncClient(timeout=20)
 app = FastAPI(title="Subtitle voice-over")
 
 
@@ -121,6 +129,35 @@ async def ocr(image_bytes: bytes, media_type: str) -> dict:
 
 
 async def synthesize(text: str, voice: str, rate: str) -> bytes:
+    """Azure Speech if configured (works from servers), otherwise free edge-tts (works from home IPs only)."""
+    if AZURE_SPEECH_KEY:
+        return await synthesize_azure(text, voice, rate)
+    return await synthesize_edge(text, voice, rate)
+
+
+async def synthesize_azure(text: str, voice: str, rate: str) -> bytes:
+    lang = "-".join(voice.split("-")[:2])  # ru-RU-DmitryNeural -> ru-RU
+    ssml = (
+        f"<speak version='1.0' xml:lang='{lang}'>"
+        f"<voice name='{xml_escape(voice)}'><prosody rate='{xml_escape(rate)}'>{xml_escape(text)}</prosody></voice>"
+        "</speak>"
+    )
+    resp = await http.post(
+        f"https://{AZURE_SPEECH_REGION}.tts.speech.microsoft.com/cognitiveservices/v1",
+        content=ssml.encode(),
+        headers={
+            "Ocp-Apim-Subscription-Key": AZURE_SPEECH_KEY,
+            "Content-Type": "application/ssml+xml",
+            "X-Microsoft-OutputFormat": "audio-24khz-48kbitrate-mono-mp3",
+            "User-Agent": "subtitle-voiceover",
+        },
+    )
+    if resp.status_code != 200:
+        raise RuntimeError(f"Azure TTS {resp.status_code}: {resp.text[:200]}")
+    return resp.content
+
+
+async def synthesize_edge(text: str, voice: str, rate: str) -> bytes:
     communicate = edge_tts.Communicate(text, voice, rate=rate)
     audio = bytearray()
     async for chunk in communicate.stream():
@@ -131,7 +168,7 @@ async def synthesize(text: str, voice: str, rate: str) -> bytes:
 
 @app.get("/api/health")
 async def health():
-    return {"ok": True, "model": MODEL}
+    return {"ok": True, "model": MODEL, "tts": "azure" if AZURE_SPEECH_KEY else "edge"}
 
 
 @app.post("/api/tts")
@@ -164,6 +201,11 @@ async def frame(
         return {"status": "empty", "ocr_ms": round(t_ocr * 1000)}
     if is_same_line(text, last_text):
         return {"status": "same", "text": text, "ocr_ms": round(t_ocr * 1000)}
+
+    if voice == "device":  # the phone speaks it with its built-in voice
+        log.info("[%s] %s  (ocr %.0f ms, device voice)", result["speaker"] or "-", text, t_ocr * 1000)
+        return {"status": "new", "speaker": result["speaker"], "text": text,
+                "ocr_ms": round(t_ocr * 1000), "total_ms": round(t_ocr * 1000)}
 
     try:
         audio = await synthesize(text, voice, rate)

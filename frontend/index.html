@@ -44,9 +44,13 @@
       <legend>Голос</legend>
       <label>Голос
         <select id="voice">
-          <option value="ru-RU-DmitryNeural">Дмитрий (м)</option>
-          <option value="ru-RU-SvetlanaNeural">Светлана (ж)</option>
+          <option value="device">Голос телефона (бесплатно)</option>
+          <option value="ru-RU-DmitryNeural">Дмитрий (сервер)</option>
+          <option value="ru-RU-SvetlanaNeural">Светлана (сервер)</option>
         </select>
+      </label>
+      <label id="deviceVoiceRow">Какой
+        <select id="deviceVoice"></select>
       </label>
       <label>Скорость <input type="range" id="rate" min="-20" max="60" step="5"><output></output></label>
       <label>Громкость <input type="range" id="volume" min="0" max="200" step="10"><output></output></label>

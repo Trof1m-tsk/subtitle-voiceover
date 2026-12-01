@@ -4,7 +4,8 @@ import { squareToQuad, rectify, regionBounds } from './homography.js';
 const DEFAULTS = {
   corners: [[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9]], // normalized video coords
   region: { x0: 0.12, x1: 0.88, y0: 0.80, y1: 0.97 },          // normalized TV coords
-  voice: 'ru-RU-DmitryNeural',
+  voice: 'device',      // 'device' = phone's built-in speech synthesis, otherwise a server voice
+  deviceVoice: '',      // name of the phone voice (empty = best Russian voice found)
   rate: 10,
   volume: 100,
   interval: 400,
@@ -83,7 +84,49 @@ bindRange('rate', () => S.rate, (v) => { S.rate = v; }, (v) => `${v > 0 ? '+' : 
 bindRange('volume', () => S.volume, (v) => { S.volume = v; if (gainNode) gainNode.gain.value = v / 100; }, (v) => `${v}%`);
 bindRange('interval', () => S.interval, (v) => { S.interval = v; }, (v) => `${v}`);
 $('voice').value = S.voice;
-$('voice').addEventListener('change', (e) => { S.voice = e.target.value; saveSettings(); });
+$('voice').addEventListener('change', (e) => { S.voice = e.target.value; saveSettings(); updateVoiceRow(); });
+$('deviceVoice').addEventListener('change', (e) => { S.deviceVoice = e.target.value; saveSettings(); });
+
+function updateVoiceRow() {
+  $('deviceVoiceRow').hidden = S.voice !== 'device';
+}
+
+// Phone voices (Web Speech API). The list loads asynchronously on some browsers.
+function russianVoices() {
+  if (!('speechSynthesis' in window)) return [];
+  return speechSynthesis.getVoices().filter((v) => v.lang.toLowerCase().startsWith('ru'));
+}
+function fillDeviceVoices() {
+  const sel = $('deviceVoice');
+  const voices = russianVoices();
+  sel.innerHTML = '';
+  if (!voices.length) {
+    sel.append(new Option('русских голосов нет', ''));
+    return;
+  }
+  // Enhanced/premium voices sound noticeably better: put them first.
+  const score = (v) => (/enhanced|premium|улучш/i.test(v.name) ? 0 : 1);
+  voices.sort((a, b) => score(a) - score(b));
+  for (const v of voices) sel.append(new Option(v.name, v.name));
+  if (!voices.some((v) => v.name === S.deviceVoice)) S.deviceVoice = voices[0].name;
+  sel.value = S.deviceVoice;
+}
+if ('speechSynthesis' in window) {
+  fillDeviceVoices();
+  speechSynthesis.addEventListener?.('voiceschanged', fillDeviceVoices);
+}
+updateVoiceRow();
+
+// A server voice is useless if the server can't synthesize: fall back to the phone voice.
+fetch('api/health').then((r) => r.json()).then((h) => {
+  const onServer = !['localhost', '127.0.0.1'].includes(location.hostname);
+  if (h.tts !== 'azure' && onServer && S.voice !== 'device') {
+    S.voice = 'device';
+    $('voice').value = 'device';
+    saveSettings();
+    updateVoiceRow();
+  }
+}).catch(() => {});
 
 const rateParam = () => `${S.rate >= 0 ? '+' : ''}${S.rate}%`;
 
@@ -324,7 +367,8 @@ function handleResult(data) {
   if (data.status === 'new') {
     lastText = data.text;
     addLog(data);
-    enqueueAudio(data.audio);
+    if (data.audio) enqueueAudio(data.audio);
+    else enqueueSpeech(data.text);
   }
 }
 
@@ -362,23 +406,45 @@ function ensureAudio() {
     gainNode.connect(audioCtx.destination);
   }
   if (audioCtx.state === 'suspended') audioCtx.resume();
+  // iOS also unlocks speech synthesis only from a tap: speak a silent utterance once.
+  if ('speechSynthesis' in window && !speechUnlocked) {
+    const u = new SpeechSynthesisUtterance(' ');
+    u.volume = 0;
+    speechSynthesis.speak(u);
+    speechUnlocked = true;
+  }
 }
+let speechUnlocked = false;
 
-function enqueueAudio(b64) {
-  if (!audioCtx || !b64) return;
-  const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
-  audioQueue.push(bytes.buffer);
+// Queue items: { audio: ArrayBuffer } (server voice) or { text: string } (phone voice).
+function enqueue(item) {
+  audioQueue.push(item);
   // Never fall behind: keep only the newest pending line.
   while (audioQueue.length > 1) audioQueue.shift();
   if (!playing) playNext();
 }
+function enqueueAudio(b64) {
+  if (!audioCtx || !b64) return;
+  enqueue({ audio: Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)).buffer });
+}
+function enqueueSpeech(text) {
+  if (!('speechSynthesis' in window)) {
+    addLog({ error: 'браузер не умеет синтез речи' });
+    return;
+  }
+  enqueue({ text });
+}
 
 async function playNext() {
-  const buf = audioQueue.shift();
-  if (!buf) { playing = false; return; }
+  const item = audioQueue.shift();
+  if (!item) { playing = false; return; }
   playing = true;
   try {
-    const audio = await audioCtx.decodeAudioData(buf);
+    if (item.text) {
+      speakOnDevice(item.text, playNext);
+      return;
+    }
+    const audio = await audioCtx.decodeAudioData(item.audio);
     const src = audioCtx.createBufferSource();
     src.buffer = audio;
     src.connect(gainNode);
@@ -390,10 +456,31 @@ async function playNext() {
   }
 }
 
+function speakOnDevice(text, done) {
+  const u = new SpeechSynthesisUtterance(text);
+  const voice = russianVoices().find((v) => v.name === S.deviceVoice) || russianVoices()[0];
+  if (voice) u.voice = voice;
+  u.lang = voice?.lang || 'ru-RU';
+  u.rate = Math.min(2, Math.max(0.5, 1 + S.rate / 100));
+  u.volume = Math.min(1, S.volume / 100);
+  let finished = false;
+  const finish = () => { if (!finished) { finished = true; done(); } };
+  u.onend = finish;
+  u.onerror = finish;
+  // Safari sometimes never fires onend: don't let the queue hang forever.
+  setTimeout(finish, 1000 + text.length * 150);
+  speechSynthesis.speak(u);
+}
+
 btnTest.addEventListener('click', async () => {
   ensureAudio();
+  const text = 'Артур, нам нужно поговорить. Проверка звука.';
+  if (S.voice === 'device') {
+    enqueueSpeech(text);
+    return;
+  }
   const form = new FormData();
-  form.append('text', 'Артур, нам нужно поговорить. Проверка звука.');
+  form.append('text', text);
   form.append('voice', S.voice);
   form.append('rate', rateParam());
   try {

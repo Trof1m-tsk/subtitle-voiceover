@@ -65,6 +65,12 @@ fly secrets set --app subtitle-voiceover-trof1m \
 fly tokens create deploy --app subtitle-voiceover-trof1m | gh secret set FLY_API_TOKEN
 ```
 
+Голос на сервере идёт через Azure Speech (бесплатный edge-tts Microsoft блокирует для IP дата-центров):
+
+```bash
+fly secrets set --app subtitle-voiceover-trof1m AZURE_SPEECH_KEY=... AZURE_SPEECH_REGION=westeurope
+```
+
 `ACCESS_TOKEN` защищает API: без него любой, кто узнает ссылку, тратил бы твой ключ Claude.
 Приложение спросит пароль один раз и запомнит его в браузере.
 
