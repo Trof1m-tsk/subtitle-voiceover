@@ -1,9 +1,9 @@
-import { squareToQuad, rectify, regionBounds } from './homography.js';
+import { squareToQuad, quadToSquare, rectify, regionBounds } from './homography.js';
 
 // ---------- settings (persisted per browser) ----------
 const DEFAULTS = {
   corners: [[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9]], // normalized video coords
-  region: { x0: 0.12, x1: 0.88, y0: 0.80, y1: 0.97 },          // normalized TV coords
+  region: { x0: 0.10, x1: 0.90, y0: 0.74, y1: 0.98 },          // normalized TV coords
   voice: 'device',      // 'device' = phone's built-in speech synthesis, otherwise a server voice
   deviceVoice: '',      // name of the phone voice (empty = best Russian voice found)
   deviceVoiceChosen: false,
@@ -25,6 +25,11 @@ function saveSettings() {
   try { localStorage.setItem(STORAGE_KEY, JSON.stringify(S)); } catch { /* ignore */ }
 }
 const S = loadSettings();
+// Repair a collapsed subtitle box (too thin to hold even one line of subtitles).
+if (!(S.region.y1 - S.region.y0 >= 0.12) || !(S.region.x1 - S.region.x0 >= 0.2)) {
+  S.region = structuredClone(DEFAULTS.region);
+  saveSettings();
+}
 
 // ---------- tuning ----------
 const STRIP_WIDTH = 800;      // px of the rectified strip sent to the backend
@@ -82,10 +87,17 @@ function bindRange(id, get, set, fmt) {
   });
 }
 const pct = (v) => `${Math.round(v)}%`;
-bindRange('sx0', () => S.region.x0 * 100, (v) => { S.region.x0 = v / 100; }, pct);
-bindRange('sx1', () => S.region.x1 * 100, (v) => { S.region.x1 = v / 100; }, pct);
+bindRange('sx0', () => S.region.x0 * 100, (v) => { S.region.x0 = Math.min(v / 100, S.region.x1 - 0.03); }, pct);
+bindRange('sx1', () => S.region.x1 * 100, (v) => { S.region.x1 = Math.max(v / 100, S.region.x0 + 0.03); }, pct);
 bindRange('sy0', () => S.region.y0 * 100, (v) => { S.region.y0 = Math.min(v / 100, S.region.y1 - 0.01); }, pct);
 bindRange('sy1', () => S.region.y1 * 100, (v) => { S.region.y1 = Math.max(v / 100, S.region.y0 + 0.01); }, pct);
+function syncRegionInputs() {
+  for (const [id, key] of [['sx0', 'x0'], ['sx1', 'x1'], ['sy0', 'y0'], ['sy1', 'y1']]) {
+    const input = $(id);
+    input.value = S.region[key] * 100;
+    input.parentElement.querySelector('output').textContent = pct(S.region[key] * 100);
+  }
+}
 bindRange('rate', () => S.rate, (v) => { S.rate = v; }, (v) => `${v > 0 ? '+' : ''}${v}%`);
 bindRange('pitch', () => S.pitch, (v) => { S.pitch = v; }, (v) => `${v}%`);
 bindRange('volume', () => S.volume, (v) => { S.volume = v; if (gainNode) gainNode.gain.value = v / 100; }, (v) => `${v}%`);
@@ -261,6 +273,13 @@ function drawOverlay() {
   ctx.closePath();
   ctx.stroke();
 
+  // Handles in the middle of the green box's edges.
+  ctx.fillStyle = 'rgba(61, 220, 132, 0.9)';
+  const mid = (u, v) => map(u, v);
+  for (const [x, y] of [mid((r.x0 + r.x1) / 2, r.y0), mid((r.x0 + r.x1) / 2, r.y1), mid(r.x0, (r.y0 + r.y1) / 2), mid(r.x1, (r.y0 + r.y1) / 2)]) {
+    ctx.fillRect(x - 9 * dpr, y - 4 * dpr, 18 * dpr, 8 * dpr);
+  }
+
   ctx.fillStyle = 'rgba(255, 204, 0, 0.85)';
   for (const [x, y] of pts) {
     ctx.beginPath();
@@ -269,29 +288,72 @@ function drawOverlay() {
   }
 }
 
-let dragIndex = -1;
-overlay.addEventListener('pointerdown', (e) => {
-  if (!stream) return;
+// Dragging: a yellow corner (TV outline), an edge of the green subtitle box, or the whole box.
+let drag = null; // { kind: 'corner', i } | { kind: 'edge', edge } | { kind: 'box', u, v, r }
+const clamp01 = (v) => Math.min(1, Math.max(0, v));
+
+function pointerToTV(e) {
   const rect = overlay.getBoundingClientRect();
   const px = (e.clientX - rect.left) / rect.width, py = (e.clientY - rect.top) / rect.height;
+  const inv = quadToSquare(S.corners);
+  return { px, py, rect, uv: inv(px, py) };
+}
+
+overlay.addEventListener('pointerdown', (e) => {
+  if (!stream) return;
+  const { px, py, rect, uv: [u, v] } = pointerToTV(e);
+
+  // 1) Corners have priority.
   let best = -1, bestD = Infinity;
   S.corners.forEach(([x, y], i) => {
     const d = Math.hypot((x - px) * rect.width, (y - py) * rect.height);
     if (d < bestD) { bestD = d; best = i; }
   });
-  if (bestD < 60) {
-    dragIndex = best;
+  if (bestD < 40) drag = { kind: 'corner', i: best };
+
+  // 2) Edges / inside of the green box (tolerance ~25 px converted to TV units).
+  if (!drag && Number.isFinite(u)) {
+    const r = S.region;
+    const map = squareToQuad(S.corners);
+    const [ax, ay] = map(0, 0), [bx, by] = map(1, 1);
+    const tvW = Math.abs(bx - ax) * rect.width || 1, tvH = Math.abs(by - ay) * rect.height || 1;
+    const tu = 25 / tvW, tv = 25 / tvH;
+    const inX = u > r.x0 - tu && u < r.x1 + tu, inY = v > r.y0 - tv && v < r.y1 + tv;
+    if (inX && Math.abs(v - r.y0) < tv) drag = { kind: 'edge', edge: 'y0' };
+    else if (inX && Math.abs(v - r.y1) < tv) drag = { kind: 'edge', edge: 'y1' };
+    else if (inY && Math.abs(u - r.x0) < tu) drag = { kind: 'edge', edge: 'x0' };
+    else if (inY && Math.abs(u - r.x1) < tu) drag = { kind: 'edge', edge: 'x1' };
+    else if (u > r.x0 && u < r.x1 && v > r.y0 && v < r.y1) drag = { kind: 'box', u, v, r: { ...r } };
+  }
+  if (drag) {
     overlay.setPointerCapture(e.pointerId);
+    e.preventDefault();
   }
 });
+
 overlay.addEventListener('pointermove', (e) => {
-  if (dragIndex < 0) return;
-  const rect = overlay.getBoundingClientRect();
-  const clamp = (v) => Math.min(1, Math.max(0, v));
-  S.corners[dragIndex] = [clamp((e.clientX - rect.left) / rect.width), clamp((e.clientY - rect.top) / rect.height)];
+  if (!drag) return;
+  const { px, py, uv: [u, v] } = pointerToTV(e);
+  const r = S.region, MIN = 0.03;
+  if (drag.kind === 'corner') {
+    S.corners[drag.i] = [clamp01(px), clamp01(py)];
+  } else if (Number.isFinite(u)) {
+    if (drag.kind === 'edge') {
+      if (drag.edge === 'y0') r.y0 = Math.min(clamp01(v), r.y1 - MIN);
+      if (drag.edge === 'y1') r.y1 = Math.max(clamp01(v), r.y0 + MIN);
+      if (drag.edge === 'x0') r.x0 = Math.min(clamp01(u), r.x1 - MIN);
+      if (drag.edge === 'x1') r.x1 = Math.max(clamp01(u), r.x0 + MIN);
+    } else {
+      const o = drag.r, w = o.x1 - o.x0, h = o.y1 - o.y0;
+      const nx0 = Math.min(1 - w, Math.max(0, o.x0 + (u - drag.u)));
+      const ny0 = Math.min(1 - h, Math.max(0, o.y0 + (v - drag.v)));
+      Object.assign(r, { x0: nx0, x1: nx0 + w, y0: ny0, y1: ny0 + h });
+    }
+    syncRegionInputs();
+  }
   drawOverlay();
 });
-const endDrag = () => { if (dragIndex >= 0) { dragIndex = -1; saveSettings(); } };
+const endDrag = () => { if (drag) { drag = null; saveSettings(); } };
 overlay.addEventListener('pointerup', endDrag);
 overlay.addEventListener('pointercancel', endDrag);
 
