@@ -71,6 +71,9 @@ fly tokens create deploy --app subtitle-voiceover-trof1m | gh secret set FLY_API
 fly secrets set --app subtitle-voiceover-trof1m AZURE_SPEECH_KEY=... AZURE_SPEECH_REGION=westeurope
 ```
 
+Голоса ElevenLabs (лучшее качество русского): `fly secrets set --app subtitle-voiceover-trof1m ELEVENLABS_API_KEY=sk_...`.
+В приложении появятся все голоса из раздела My Voices аккаунта ElevenLabs.
+
 `ACCESS_TOKEN` защищает API: без него любой, кто узнает ссылку, тратил бы твой ключ Claude.
 Приложение спросит пароль один раз и запомнит его в браузере.
 

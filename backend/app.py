@@ -41,6 +41,14 @@ ACCESS_TOKEN = os.getenv("ACCESS_TOKEN", "")
 # the free edge-tts endpoint for datacenter IPs.
 AZURE_SPEECH_KEY = os.getenv("AZURE_SPEECH_KEY", "")
 AZURE_SPEECH_REGION = os.getenv("AZURE_SPEECH_REGION", "westeurope")
+# ElevenLabs (voices are addressed as "el:<voice_id>"). Flash is cheaper and faster; multilingual_v2 sounds richer.
+ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY", "")
+ELEVENLABS_MODEL = os.getenv("ELEVENLABS_MODEL", "eleven_flash_v2_5")
+
+AZURE_VOICES = [
+    {"id": "ru-RU-DmitryNeural", "name": "Дмитрий (Azure)", "gender": "male"},
+    {"id": "ru-RU-SvetlanaNeural", "name": "Светлана (Azure)", "gender": "female"},
+]
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("voiceover")
@@ -130,7 +138,9 @@ async def ocr(image_bytes: bytes, media_type: str) -> dict:
 
 
 async def synthesize(text: str, voice: str, rate: str) -> bytes:
-    """Azure Speech if configured (works from servers), otherwise free edge-tts (works from home IPs only)."""
+    """ElevenLabs for "el:" voices; Azure Speech if configured; otherwise free edge-tts (home IPs only)."""
+    if voice.startswith("el:"):
+        return await synthesize_elevenlabs(text, voice[3:], rate)
     if AZURE_SPEECH_KEY:
         return await synthesize_azure(text, voice, rate)
     return await synthesize_edge(text, voice, rate)
@@ -158,6 +168,62 @@ async def synthesize_azure(text: str, voice: str, rate: str) -> bytes:
     return resp.content
 
 
+def rate_to_speed(rate: str) -> float:
+    """'+10%' -> 1.1, clamped to ElevenLabs' allowed 0.7..1.2."""
+    try:
+        pct = float(rate.strip().rstrip("%"))
+    except ValueError:
+        pct = 0.0
+    return max(0.7, min(1.2, 1 + pct / 100))
+
+
+async def synthesize_elevenlabs(text: str, voice_id: str, rate: str) -> bytes:
+    if not ELEVENLABS_API_KEY:
+        raise RuntimeError("ELEVENLABS_API_KEY is not set")
+    resp = await http.post(
+        f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}",
+        params={"output_format": "mp3_44100_64"},
+        headers={"xi-api-key": ELEVENLABS_API_KEY},
+        json={
+            "text": text,
+            "model_id": ELEVENLABS_MODEL,
+            # Only Flash/Turbo v2.5 accept an explicit language; other models detect it themselves.
+            **({"language_code": "ru"} if "v2_5" in ELEVENLABS_MODEL else {}),
+            "voice_settings": {"stability": 0.5, "similarity_boost": 0.75, "speed": rate_to_speed(rate)},
+        },
+    )
+    if resp.status_code != 200:
+        raise RuntimeError(f"ElevenLabs {resp.status_code}: {resp.text[:300]}")
+    return resp.content
+
+
+_el_voices_cache: tuple[float, list] | None = None
+
+
+async def elevenlabs_voices() -> list:
+    """Voices from the user's ElevenLabs account ("My Voices" + premade), cached for 10 minutes."""
+    global _el_voices_cache
+    if not ELEVENLABS_API_KEY:
+        return []
+    if _el_voices_cache and time.time() - _el_voices_cache[0] < 600:
+        return _el_voices_cache[1]
+    resp = await http.get("https://api.elevenlabs.io/v1/voices", headers={"xi-api-key": ELEVENLABS_API_KEY})
+    resp.raise_for_status()
+    voices = []
+    for v in resp.json().get("voices", []):
+        labels = v.get("labels") or {}
+        extra = ", ".join(x for x in (labels.get("accent"), labels.get("age"), labels.get("description")) if x)
+        voices.append({
+            "id": f"el:{v['voice_id']}",
+            "name": f"{v['name']} (ElevenLabs{', ' + extra if extra else ''})",
+            "gender": labels.get("gender", ""),
+        })
+    # Male voices first: most RDR2 lines are spoken by men.
+    voices.sort(key=lambda v: (v["gender"] != "male", v["name"]))
+    _el_voices_cache = (time.time(), voices)
+    return voices
+
+
 async def synthesize_edge(text: str, voice: str, rate: str) -> bytes:
     communicate = edge_tts.Communicate(text, voice, rate=rate)
     audio = bytearray()
@@ -169,7 +235,26 @@ async def synthesize_edge(text: str, voice: str, rate: str) -> bytes:
 
 @app.get("/api/health")
 async def health():
-    return {"ok": True, "model": MODEL, "tts": "azure" if AZURE_SPEECH_KEY else "edge"}
+    return {
+        "ok": True,
+        "model": MODEL,
+        "tts": "azure" if AZURE_SPEECH_KEY else "edge",
+        "elevenlabs": bool(ELEVENLABS_API_KEY),
+    }
+
+
+@app.get("/api/voices")
+async def voices():
+    """Server voices the phone can choose from (in addition to its own built-in voice)."""
+    result = []
+    try:
+        result += await elevenlabs_voices()
+    except Exception as exc:  # noqa: BLE001
+        log.exception("ElevenLabs voices failed")
+        result.append({"id": "", "name": f"ElevenLabs: ошибка ({exc})", "gender": ""})
+    if AZURE_SPEECH_KEY:
+        result += AZURE_VOICES
+    return {"voices": result}
 
 
 @app.post("/api/tts")

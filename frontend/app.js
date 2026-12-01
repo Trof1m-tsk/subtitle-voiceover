@@ -91,7 +91,12 @@ bindRange('pitch', () => S.pitch, (v) => { S.pitch = v; }, (v) => `${v}%`);
 bindRange('volume', () => S.volume, (v) => { S.volume = v; if (gainNode) gainNode.gain.value = v / 100; }, (v) => `${v}%`);
 bindRange('interval', () => S.interval, (v) => { S.interval = v; }, (v) => `${v}`);
 $('voice').value = S.voice;
-$('voice').addEventListener('change', (e) => { S.voice = e.target.value; saveSettings(); updateVoiceRow(); });
+$('voice').addEventListener('change', (e) => {
+  S.voice = e.target.value;
+  S.voiceChosen = true;
+  saveSettings();
+  updateVoiceRow();
+});
 $('deviceVoice').addEventListener('change', (e) => {
   S.deviceVoice = e.target.value;
   S.deviceVoiceChosen = true; // user picked it explicitly: don't auto-switch to an enhanced voice
@@ -131,19 +136,32 @@ if ('speechSynthesis' in window) {
 }
 updateVoiceRow();
 
-// Server voices only make sense when the server can synthesize (Azure configured, or local edge-tts).
-// Otherwise hide them and use the phone voice.
-fetch('api/health').then((r) => r.json()).then((h) => {
-  const onServer = !['localhost', '127.0.0.1'].includes(location.hostname);
-  if (h.tts === 'azure' || !onServer) return;
-  for (const opt of [...$('voice').options]) if (opt.value !== 'device') opt.remove();
-  if (S.voice !== 'device') {
-    S.voice = 'device';
+// Server voices (ElevenLabs, Azure) come from the backend; the phone voice is always available.
+async function loadServerVoices() {
+  let list = [];
+  try {
+    list = (await api('api/voices')).voices || [];
+  } catch (err) {
+    addLog({ error: 'список голосов: ' + err.message });
+  }
+  const sel = $('voice');
+  for (const opt of [...sel.options]) if (opt.value !== 'device') opt.remove();
+  for (const v of list) {
+    const opt = new Option((v.gender === 'male' ? '♂ ' : v.gender === 'female' ? '♀ ' : '') + v.name, v.id);
+    opt.disabled = !v.id;
+    sel.append(opt);
+  }
+  const ids = list.filter((v) => v.id).map((v) => v.id);
+  if (!ids.includes(S.voice)) {
+    // First time with server voices: prefer a male ElevenLabs voice, otherwise the phone.
+    const male = list.find((v) => v.id && v.gender === 'male');
+    S.voice = S.voiceChosen ? 'device' : (male?.id || ids[0] || 'device');
+    if (!ids.includes(S.voice)) S.voice = 'device';
     saveSettings();
   }
-  $('voice').value = 'device';
+  sel.value = S.voice;
   updateVoiceRow();
-}).catch(() => {});
+}
 
 const rateParam = () => `${S.rate >= 0 ? '+' : ''}${S.rate}%`;
 
@@ -154,7 +172,7 @@ try { accessToken = localStorage.getItem(TOKEN_KEY) || ''; } catch { /* ignore *
 
 async function api(path, form) {
   for (let attempt = 0; attempt < 2; attempt++) {
-    const res = await fetch(path, { method: 'POST', body: form, headers: { 'X-Access-Token': accessToken } });
+    const res = await fetch(path, { method: form ? 'POST' : 'GET', body: form, headers: { 'X-Access-Token': accessToken } });
     if (res.status === 401 && attempt === 0) {
       const t = window.prompt('Пароль доступа к озвучке:');
       if (!t) throw new Error('нужен пароль');
@@ -588,3 +606,4 @@ btnStart.addEventListener('click', () => {
 });
 
 drawOverlay();
+loadServerVoices();
