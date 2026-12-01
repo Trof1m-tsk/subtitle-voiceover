@@ -8,6 +8,7 @@ const DEFAULTS = {
   deviceVoice: '',      // name of the phone voice (empty = best Russian voice found)
   deviceVoiceChosen: false,
   rate: 10,
+  pitch: 100,           // phone voice pitch, % (lower = deeper)
   volume: 100,
   interval: 400,
 };
@@ -27,10 +28,12 @@ const S = loadSettings();
 
 // ---------- tuning ----------
 const STRIP_WIDTH = 800;      // px of the rectified strip sent to the backend
-const SIG_STEP = 4;           // signature sampling step (px)
-const CHANGED_THRESHOLD = 4;  // mean abs diff vs last sent strip => "subtitle changed"
-const STABLE_THRESHOLD = 3;   // mean abs diff vs previous frame => "image settled"
+const BLOCK = 8;               // signature = share of bright pixels in BLOCK×BLOCK blocks
+const BRIGHT_LUM = 160;        // camera rarely sees TV white as pure 255
+const STABLE_RATIO = 0.25;     // text mask changed less than this vs previous frame => image settled
+const CHANGED_RATIO = 0.3;     // text mask changed more than this vs last sent strip => new subtitle
 const MIN_BRIGHT_RATIO = 0.004; // fewer bright pixels than this => no subtitles, skip
+const HEARTBEAT_MS = 4000;     // safety net: resend at least this often while there is bright text
 const TV_ASPECT = 16 / 9;
 
 // ---------- elements ----------
@@ -59,6 +62,7 @@ let playing = false;
 let tickTimer = null;
 let sentCount = 0;
 let lastStatus = '';
+let lastSendTime = 0;
 
 function setStatus(text, cls = '') {
   statusEl.textContent = text;
@@ -83,6 +87,7 @@ bindRange('sx1', () => S.region.x1 * 100, (v) => { S.region.x1 = v / 100; }, pct
 bindRange('sy0', () => S.region.y0 * 100, (v) => { S.region.y0 = Math.min(v / 100, S.region.y1 - 0.01); }, pct);
 bindRange('sy1', () => S.region.y1 * 100, (v) => { S.region.y1 = Math.max(v / 100, S.region.y0 + 0.01); }, pct);
 bindRange('rate', () => S.rate, (v) => { S.rate = v; }, (v) => `${v > 0 ? '+' : ''}${v}%`);
+bindRange('pitch', () => S.pitch, (v) => { S.pitch = v; }, (v) => `${v}%`);
 bindRange('volume', () => S.volume, (v) => { S.volume = v; if (gainNode) gainNode.gain.value = v / 100; }, (v) => `${v}%`);
 bindRange('interval', () => S.interval, (v) => { S.interval = v; }, (v) => `${v}`);
 $('voice').value = S.voice;
@@ -95,6 +100,7 @@ $('deviceVoice').addEventListener('change', (e) => {
 
 function updateVoiceRow() {
   $('deviceVoiceRow').hidden = S.voice !== 'device';
+  $('pitchRow').hidden = S.voice !== 'device';
 }
 
 // Phone voices (Web Speech API). The list loads asynchronously on some browsers.
@@ -303,27 +309,37 @@ function captureStrip() {
   return out;
 }
 
-// Coarse grayscale signature + share of bright pixels (subtitle text is usually white).
+// Text-mask signature: share of bright pixels in every BLOCK×BLOCK block.
+// Subtitles are much brighter than the background, so camera noise barely moves the mask,
+// while a new line moves it a lot, regardless of how long the line is.
 function signature(img) {
   const { width: W, height: H, data } = img;
-  const sig = [];
-  let bright = 0;
-  for (let y = 0; y < H; y += SIG_STEP) {
-    for (let x = 0; x < W; x += SIG_STEP) {
+  const bw = Math.ceil(W / BLOCK), bh = Math.ceil(H / BLOCK);
+  const brightCnt = new Float32Array(bw * bh), cnt = new Uint16Array(bw * bh);
+  let bright = 0, total = 0;
+  for (let y = 0; y < H; y += 2) {
+    const row = Math.floor(y / BLOCK) * bw;
+    for (let x = 0; x < W; x += 2) {
       const o = (y * W + x) * 4;
       const lum = 0.299 * data[o] + 0.587 * data[o + 1] + 0.114 * data[o + 2];
-      sig.push(lum);
-      if (lum > 160) bright++; // camera rarely sees TV white as pure 255
+      const b = row + Math.floor(x / BLOCK);
+      cnt[b]++;
+      total++;
+      if (lum > BRIGHT_LUM) { brightCnt[b]++; bright++; }
     }
   }
-  return { sig, brightRatio: bright / sig.length };
+  const sig = new Float32Array(bw * bh);
+  for (let i = 0; i < sig.length; i++) sig[i] = cnt[i] ? brightCnt[i] / cnt[i] : 0;
+  return { sig, brightRatio: bright / total };
 }
 
+// 0 = same text mask, 1 = completely different. Infinity if not comparable.
 function sigDiff(a, b) {
   if (!a || !b || a.length !== b.length) return Infinity;
-  let s = 0;
-  for (let i = 0; i < a.length; i++) s += Math.abs(a[i] - b[i]);
-  return s / a.length;
+  let d = 0, sa = 0, sb = 0;
+  for (let i = 0; i < a.length; i++) { d += Math.abs(a[i] - b[i]); sa += a[i]; sb += b[i]; }
+  const norm = Math.max(sa, sb);
+  return norm < 1e-6 ? 0 : d / norm;
 }
 
 function scheduleTick() {
@@ -339,32 +355,44 @@ function tick() {
       const frameDiff = sigDiff(sig, prevSig);
       const sentDiff = sigDiff(sig, lastSentSig);
       prevSig = sig;
+
+      const stable = frameDiff < STABLE_RATIO;
+      const changed = sentDiff > CHANGED_RATIO;
+      const hasText = brightRatio >= MIN_BRIGHT_RATIO;
+      const heartbeat = hasText && Date.now() - lastSendTime > HEARTBEAT_MS;
+
       let wait = '';
       if (!running) wait = 'не запущено';
       else if (inFlight) wait = 'жду ответ сервера';
-      else if (frameDiff >= STABLE_THRESHOLD) wait = 'картинка ещё меняется';
-      else if (sentDiff <= CHANGED_THRESHOLD) wait = 'без изменений';
-      else if (brightRatio < MIN_BRIGHT_RATIO) wait = 'нет светлого текста';
+      else if (!hasText) wait = 'нет светлого текста';
+      else if (!stable && !heartbeat) wait = 'картинка ещё меняется';
+      else if (!changed && !heartbeat) wait = 'без изменений';
 
-      if (running && !inFlight && frameDiff < STABLE_THRESHOLD && sentDiff > CHANGED_THRESHOLD) {
-        lastSentSig = sig;
-        if (brightRatio >= MIN_BRIGHT_RATIO) { sendStrip(); wait = 'отправляю'; }
+      if (running && !inFlight) {
+        if (hasText && ((stable && changed) || heartbeat)) {
+          lastSentSig = sig;
+          sendStrip();
+          wait = heartbeat && !(stable && changed) ? 'контрольная отправка' : 'отправляю';
+        } else if (!hasText && changed) {
+          lastSentSig = sig; // text disappeared: remember the empty strip, nothing to send
+        }
       }
       statsEl.textContent =
-        `Δкадр ${fmtNum(frameDiff)} (<${STABLE_THRESHOLD}) · Δотпр ${fmtNum(sentDiff)} (>${CHANGED_THRESHOLD}) · ` +
-        `светлых ${(brightRatio * 100).toFixed(2)}% (≥${MIN_BRIGHT_RATIO * 100}) · запросов ${sentCount} · ${wait}` +
-        (lastStatus ? ` · ответ: ${lastStatus}` : '');
+        `Δкадр ${fmtNum(frameDiff)} (<${STABLE_RATIO}) · Δотпр ${fmtNum(sentDiff)} (>${CHANGED_RATIO}) · ` +
+        `светлых ${(brightRatio * 100).toFixed(2)}% · ` +
+        `запросов ${sentCount} · ${wait}` + (lastStatus ? ` · ответ: ${lastStatus}` : '');
     }
   } catch (err) {
     console.error(err);
   }
   scheduleTick();
 }
-const fmtNum = (n) => (Number.isFinite(n) ? n.toFixed(1) : '-');
+const fmtNum = (n) => (Number.isFinite(n) ? n.toFixed(2) : '-');
 
 async function sendStrip() {
   inFlight = true;
   sentCount++;
+  lastSendTime = Date.now();
   try {
     const blob = await new Promise((r) => stripCanvas.toBlob(r, 'image/jpeg', 0.85));
     const form = new FormData();
@@ -489,6 +517,7 @@ function speakOnDevice(text, done) {
   if (voice) u.voice = voice;
   u.lang = voice?.lang || 'ru-RU';
   u.rate = Math.min(2, Math.max(0.5, 1 + S.rate / 100));
+  u.pitch = Math.min(2, Math.max(0, S.pitch / 100));
   u.volume = Math.min(1, S.volume / 100);
   let finished = false;
   const finish = () => { if (!finished) { finished = true; done(); } };
