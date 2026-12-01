@@ -32,7 +32,7 @@ from fastapi.staticfiles import StaticFiles
 
 load_dotenv(Path(__file__).parent / ".env")
 
-MODEL = os.getenv("OCR_MODEL", "claude-haiku-4-5")
+MODEL = os.getenv("OCR_MODEL", "claude-haiku-5-5")
 DEFAULT_VOICE = os.getenv("TTS_VOICE", "ru-RU-DmitryNeural")
 SAME_LINE_RATIO = float(os.getenv("SAME_LINE_RATIO", "0.85"))
 # If set, every /api/* call (except health) must send header X-Access-Token with this value.
@@ -68,15 +68,30 @@ async def require_access_token(request: Request, call_next):
     return await call_next(request)
 
 OCR_PROMPT = """На изображении полоса с экрана телевизора, снятая камерой телефона.
-В ней могут быть субтитры видеоигры на русском языке (обычно белый текст).
+В ней могут быть субтитры игры Red Dead Redemption 2 на русском языке (обычно белый текст).
 
 Задача: дословно прочитать текст субтитров.
 - Исправь только явные ошибки распознавания (искажённые буквы), не перефразируй.
-- Если перед репликой есть имя говорящего (например «Артур:»), вынеси его в поле speaker.
+- Если перед репликой есть имя говорящего (например «Артур:» или «Датч ван дер Линде:»), вынеси его в поле speaker.
+  В text имя не включай. Если в полосе несколько реплик разных персонажей, верни только последнюю.
+- speaker_gender: пол говорящего, "male" или "female".
+  Сначала сверься со списком персонажей RDR2 ниже (имена в русской локализации могут писаться по-разному,
+  сопоставляй по смыслу: «Эбигейл» = «Абигейл», «мисс Гримшоу» = «Сьюзан Гримшоу» и т.п.).
+  Женщины: Сэди Адлер, Эбигейл Робертс (Марстон), Карен Джонс, Мэри-Бет Гаскилл, Тилли Джексон,
+  Сьюзан Гримшоу (мисс Гримшоу), Молли О'Ши, Мэри Линтон, Шарлотта Бальфур, Пенелопа Брейтуэйт,
+  Кэтрин Брейтуэйт, сестра Кальдерон, Эдит Даунс.
+  Мужчины: Датч ван дер Линде, Хозия Мэтьюс, Джон Марстон, Джек Марстон, Хавьер Эскуэла, Билл Уильямсон,
+  Чарльз Смит, Ленни Саммерс, Мика Белл, Шон Макгуайр, Киран Даффи, Пирсон (Саймон Пирсон),
+  Леопольд Штраус, Дядюшка, преподобный Свонсон, Джозайя Трелони, Корнуолл, Энджело Бронте, Колм О'Дрисколл,
+  агент Милтон, агент Росс, шериф Грей, шериф Малкольм, Хамиш, Рейнс Фолл, Игл Флайс, Альберт Мейсон,
+  Бо Грей.
+  Если персонажа нет в списке: определи по имени или по слову-обозначению («Прохожая», «Женщина»,
+  «Продавщица» = female; «Незнакомец», «Мужчина», «Бандит», «Шериф» = male). Если имени нет вовсе,
+  определи по грамматике реплики («я сказала», «я устала» = female). Если понять нельзя, верни "unknown".
 - Если субтитров нет или текст нечитаем, верни пустую строку в text.
 
 Ответь ТОЛЬКО JSON без пояснений:
-{"speaker": "<имя или пустая строка>", "text": "<реплика>"}"""
+{"speaker": "<имя или пустая строка>", "speaker_gender": "male|female|unknown", "text": "<реплика>"}"""
 
 
 def normalize(s: str) -> str:
@@ -100,13 +115,15 @@ def is_same_line(a: str, b: str) -> bool:
 def parse_ocr_json(raw: str) -> dict:
     match = re.search(r"\{.*\}", raw, re.S)
     if not match:
-        return {"speaker": "", "text": ""}
+        return {"speaker": "", "gender": "unknown", "text": ""}
     try:
         data = json.loads(match.group(0))
     except json.JSONDecodeError:
-        return {"speaker": "", "text": ""}
+        return {"speaker": "", "gender": "unknown", "text": ""}
+    gender = str(data.get("speaker_gender") or "").strip().lower()
     return {
         "speaker": str(data.get("speaker") or "").strip(),
+        "gender": gender if gender in ("male", "female") else "unknown",
         "text": str(data.get("text") or "").strip(),
     }
 
@@ -264,11 +281,27 @@ async def tts(text: str = Form(...), voice: str = Form(DEFAULT_VOICE), rate: str
     return {"status": "new", "text": text, "audio": base64.b64encode(audio).decode()}
 
 
+ARTHUR_NAMES = ("артур", "arthur", "морган")
+
+
+def speaker_role(speaker: str, gender: str) -> str:
+    """'arthur' | 'female' | 'male' (unknown speakers count as male: most of RDR2's cast)."""
+    name = speaker.lower()
+    if any(n in name for n in ARTHUR_NAMES):
+        return "arthur"
+    if gender == "female":
+        return "female"
+    return "male"
+
+
 @app.post("/api/frame")
 async def frame(
     image: UploadFile = File(...),
     last_text: str = Form(""),
-    voice: str = Form(DEFAULT_VOICE),
+    voice: str = Form(DEFAULT_VOICE),            # legacy single voice
+    voice_arthur: str = Form(""),
+    voice_male: str = Form(""),
+    voice_female: str = Form(""),
     rate: str = Form("+10%"),
 ):
     t0 = time.perf_counter()
@@ -288,27 +321,24 @@ async def frame(
     if is_same_line(text, last_text):
         return {"status": "same", "text": text, "ocr_ms": round(t_ocr * 1000)}
 
-    if voice == "device":  # the phone speaks it with its built-in voice
-        log.info("[%s] %s  (ocr %.0f ms, device voice)", result["speaker"] or "-", text, t_ocr * 1000)
-        return {"status": "new", "speaker": result["speaker"], "text": text,
-                "ocr_ms": round(t_ocr * 1000), "total_ms": round(t_ocr * 1000)}
+    role = speaker_role(result["speaker"], result["gender"])
+    chosen = {"arthur": voice_arthur, "male": voice_male, "female": voice_female}[role] or voice
+    base = {"status": "new", "speaker": result["speaker"], "gender": result["gender"], "role": role,
+            "voice": chosen, "text": text, "ocr_ms": round(t_ocr * 1000)}
+
+    if chosen == "device":  # the phone speaks it with its built-in voice
+        log.info("[%s/%s] %s  (ocr %.0f ms, device voice)", result["speaker"] or "-", role, text, t_ocr * 1000)
+        return {**base, "total_ms": round(t_ocr * 1000)}
 
     try:
-        audio = await synthesize(text, voice, rate)
+        audio = await synthesize(text, chosen, rate)
     except Exception as exc:  # noqa: BLE001
         log.exception("TTS failed")
         return JSONResponse({"error": f"tts: {exc}", "text": text}, status_code=502)
     t_total = time.perf_counter() - t0
 
-    log.info("[%s] %s  (ocr %.0f ms, total %.0f ms)", result["speaker"] or "-", text, t_ocr * 1000, t_total * 1000)
-    return {
-        "status": "new",
-        "speaker": result["speaker"],
-        "text": text,
-        "audio": base64.b64encode(audio).decode(),
-        "ocr_ms": round(t_ocr * 1000),
-        "total_ms": round(t_total * 1000),
-    }
+    log.info("[%s/%s] %s  (ocr %.0f ms, total %.0f ms)", result["speaker"] or "-", role, text, t_ocr * 1000, t_total * 1000)
+    return {**base, "audio": base64.b64encode(audio).decode(), "total_ms": round(t_total * 1000)}
 
 
 # Frontend (must be mounted after the API routes).

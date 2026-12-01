@@ -4,7 +4,9 @@ import { squareToQuad, quadToSquare, rectify, regionBounds } from './homography.
 const DEFAULTS = {
   corners: [[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9]], // normalized video coords
   region: { x0: 0.10, x1: 0.90, y0: 0.74, y1: 0.98 },          // normalized TV coords
-  voice: 'device',      // 'device' = phone's built-in speech synthesis, otherwise a server voice
+  // Voice per role. 'device' = phone's built-in speech synthesis, otherwise a server voice id ('el:...').
+  voices: { arthur: '', male: '', female: '' },
+  voicesChosen: {},
   deviceVoice: '',      // name of the phone voice (empty = best Russian voice found)
   deviceVoiceChosen: false,
   rate: 10,
@@ -25,6 +27,17 @@ function saveSettings() {
   try { localStorage.setItem(STORAGE_KEY, JSON.stringify(S)); } catch { /* ignore */ }
 }
 const S = loadSettings();
+const ROLES = { arthur: 'Артур', male: 'мужчина', female: 'женщина' };
+const TEST_LINES = {
+  arthur: 'Датч, у меня плохое предчувствие насчёт всего этого.',
+  male: 'Артур, сынок, нам нужно поговорить. Наедине.',
+  female: 'Мистер Морган, вы опять с головы до ног в грязи.',
+};
+// Migrate from the single-voice version.
+if (S.voice && !S.voices.male) {
+  S.voices = { arthur: '', male: S.voice, female: '' };
+  delete S.voice;
+}
 // Repair a collapsed subtitle box (too thin to hold even one line of subtitles).
 if (!(S.region.y1 - S.region.y0 >= 0.12) || !(S.region.x1 - S.region.x0 >= 0.2)) {
   S.region = structuredClone(DEFAULTS.region);
@@ -45,7 +58,7 @@ const TV_ASPECT = 16 / 9;
 const $ = (id) => document.getElementById(id);
 const video = $('video'), overlay = $('overlay'), stripCanvas = $('strip');
 const statusEl = $('status'), statsEl = $('stats'), logEl = $('log');
-const btnCamera = $('btnCamera'), btnStart = $('btnStart'), btnTest = $('btnTest');
+const btnCamera = $('btnCamera'), btnStart = $('btnStart');
 const btnLock = $('btnLock'), btnReset = $('btnReset');
 
 const cropCanvas = document.createElement('canvas');
@@ -102,13 +115,14 @@ bindRange('rate', () => S.rate, (v) => { S.rate = v; }, (v) => `${v > 0 ? '+' : 
 bindRange('pitch', () => S.pitch, (v) => { S.pitch = v; }, (v) => `${v}%`);
 bindRange('volume', () => S.volume, (v) => { S.volume = v; if (gainNode) gainNode.gain.value = v / 100; }, (v) => `${v}%`);
 bindRange('interval', () => S.interval, (v) => { S.interval = v; }, (v) => `${v}`);
-$('voice').value = S.voice;
-$('voice').addEventListener('change', (e) => {
-  S.voice = e.target.value;
-  S.voiceChosen = true;
-  saveSettings();
-  updateVoiceRow();
-});
+for (const role of Object.keys(ROLES)) {
+  $('voice_' + role).addEventListener('change', (e) => {
+    S.voices[role] = e.target.value;
+    S.voicesChosen[role] = true;
+    saveSettings();
+    updateVoiceRow();
+  });
+}
 $('deviceVoice').addEventListener('change', (e) => {
   S.deviceVoice = e.target.value;
   S.deviceVoiceChosen = true; // user picked it explicitly: don't auto-switch to an enhanced voice
@@ -116,8 +130,9 @@ $('deviceVoice').addEventListener('change', (e) => {
 });
 
 function updateVoiceRow() {
-  $('deviceVoiceRow').hidden = S.voice !== 'device';
-  $('pitchRow').hidden = S.voice !== 'device';
+  const usesDevice = Object.values(S.voices).includes('device');
+  $('deviceVoiceRow').hidden = !usesDevice;
+  $('pitchRow').hidden = !usesDevice;
 }
 
 // Phone voices (Web Speech API). The list loads asynchronously on some browsers.
@@ -156,22 +171,45 @@ async function loadServerVoices() {
   } catch (err) {
     addLog({ error: 'список голосов: ' + err.message });
   }
-  const sel = $('voice');
-  for (const opt of [...sel.options]) if (opt.value !== 'device') opt.remove();
-  for (const v of list) {
-    const opt = new Option((v.gender === 'male' ? '♂ ' : v.gender === 'female' ? '♀ ' : '') + v.name, v.id);
-    opt.disabled = !v.id;
-    sel.append(opt);
+  const ok = list.filter((v) => v.id);
+  const ids = ok.map((v) => v.id);
+  const males = ok.filter((v) => v.gender === 'male').map((v) => v.id);
+  const females = ok.filter((v) => v.gender === 'female').map((v) => v.id);
+  // Preferred ElevenLabs voices by name: deep Brian for Arthur, a brighter younger male voice for
+  // everybody else (so Arthur is always recognizable), any female voice for women.
+  const byName = (names, pool) => {
+    for (const n of names) {
+      const v = ok.find((x) => pool.includes(x.id) && x.name.toLowerCase().startsWith(n.toLowerCase()));
+      if (v) return v.id;
+    }
+    return undefined;
+  };
+  const arthur = byName(['Brian'], males) || males[0];
+  const otherMale = byName(['Liam', 'Will', 'Charlie', 'Chris', 'Eric', 'Callum'], males.filter((id) => id !== arthur))
+    || males.find((id) => id !== arthur);
+  const defaults = {
+    arthur: arthur || ids[0] || 'device',
+    male: otherMale || arthur || ids[0] || 'device',
+    female: byName(['Sarah', 'Jessica', 'Laura', 'Alice', 'Matilda', 'Lily'], females) || females[0] || ids[0] || 'device',
+  };
+  for (const role of Object.keys(ROLES)) {
+    const sel = $('voice_' + role);
+    sel.innerHTML = '';
+    sel.append(new Option('Голос телефона', 'device'));
+    for (const v of list) {
+      const opt = new Option((v.gender === 'male' ? '♂ ' : v.gender === 'female' ? '♀ ' : '') + v.name, v.id);
+      opt.disabled = !v.id;
+      sel.append(opt);
+    }
+    const cur = S.voices[role];
+    if (S.voiceDefaultsVersion !== 2 && !S.voicesChosen[role]) S.voices[role] = '';
+    if (S.voices[role] !== 'device' && !ids.includes(S.voices[role])) {
+      S.voices[role] = S.voicesChosen[role] && cur ? 'device' : defaults[role];
+    }
+    sel.value = S.voices[role];
   }
-  const ids = list.filter((v) => v.id).map((v) => v.id);
-  if (!ids.includes(S.voice)) {
-    // First time with server voices: prefer a male ElevenLabs voice, otherwise the phone.
-    const male = list.find((v) => v.id && v.gender === 'male');
-    S.voice = S.voiceChosen ? 'device' : (male?.id || ids[0] || 'device');
-    if (!ids.includes(S.voice)) S.voice = 'device';
-    saveSettings();
-  }
-  sel.value = S.voice;
+  S.voiceDefaultsVersion = 2;
+  saveSettings();
   updateVoiceRow();
 }
 
@@ -443,16 +481,19 @@ function tick() {
 
       let wait = '';
       if (!running) wait = 'не запущено';
-      else if (inFlight) wait = 'жду ответ сервера';
-      else if (!hasText) wait = 'нет светлого текста';
+      else if (!hasText) wait = inFlight ? 'жду ответ сервера' : 'нет светлого текста';
       else if (!stable && !heartbeat) wait = 'картинка ещё меняется';
-      else if (!changed && !heartbeat) wait = 'без изменений';
+      else if (!changed && !heartbeat) wait = inFlight ? 'жду ответ сервера' : 'без изменений';
 
-      if (running && !inFlight) {
-        if (hasText && ((stable && changed) || heartbeat)) {
+      if (running) {
+        // A new subtitle is captured right away, even while the previous one is still being recognized:
+        // short lines that appear and vanish during a request are no longer lost.
+        const fresh = hasText && stable && changed;
+        const beat = heartbeat && !inFlight && !stripQueue.length;
+        if (fresh || beat) {
           lastSentSig = sig;
-          sendStrip();
-          wait = heartbeat && !(stable && changed) ? 'контрольная отправка' : 'отправляю';
+          captureForSend();
+          wait = fresh ? 'новая реплика в очередь' : 'контрольная отправка';
         } else if (!hasText && changed) {
           lastSentSig = sig; // text disappeared: remember the empty strip, nothing to send
         }
@@ -460,7 +501,7 @@ function tick() {
       statsEl.textContent =
         `Δкадр ${fmtNum(frameDiff)} (<${STABLE_RATIO}) · Δотпр ${fmtNum(sentDiff)} (>${CHANGED_RATIO}) · ` +
         `светлых ${(brightRatio * 100).toFixed(2)}% · ` +
-        `запросов ${sentCount} · ${wait}` + (lastStatus ? ` · ответ: ${lastStatus}` : '');
+        `запросов ${sentCount} · в очереди ${stripQueue.length} · ${wait}` + (lastStatus ? ` · ответ: ${lastStatus}` : '');
     }
   } catch (err) {
     console.error(err);
@@ -469,26 +510,45 @@ function tick() {
 }
 const fmtNum = (n) => (Number.isFinite(n) ? n.toFixed(2) : '-');
 
-async function sendStrip() {
+// Captured strips waiting for recognition (sent one by one, so lines keep their order
+// and the server can tell repeats from new lines).
+const stripQueue = [];
+const MAX_STRIP_QUEUE = 4;
+
+function captureForSend() {
+  lastSendTime = Date.now();
+  const blob = new Promise((r) => stripCanvas.toBlob(r, 'image/jpeg', 0.85)); // snapshot now
+  stripQueue.push({ blob, t: Date.now() });
+  while (stripQueue.length > MAX_STRIP_QUEUE) stripQueue.shift();
+  pumpStrips();
+}
+
+async function pumpStrips() {
+  if (inFlight || !stripQueue.length) return;
+  const item = stripQueue.shift();
   inFlight = true;
   sentCount++;
-  lastSendTime = Date.now();
   try {
-    const blob = await new Promise((r) => stripCanvas.toBlob(r, 'image/jpeg', 0.85));
     const form = new FormData();
-    form.append('image', blob, 'strip.jpg');
+    form.append('image', await item.blob, 'strip.jpg');
     form.append('last_text', lastText);
-    form.append('voice', S.voice);
+    for (const role of Object.keys(ROLES)) form.append('voice_' + role, S.voices[role] || 'device');
     form.append('rate', rateParam());
-    handleResult(await api('api/frame', form));
+    handleResult(await api('api/frame', form), item.t);
   } catch (err) {
     addLog({ error: err.message });
   } finally {
     inFlight = false;
+    pumpStrips();
   }
 }
 
-function handleResult(data) {
+// Manual "recognize now" button.
+function sendStrip() {
+  captureForSend();
+}
+
+function handleResult(data, seenAt = Date.now()) {
   lastStatus = { empty: 'субтитров не видно', same: 'та же реплика', new: 'новая реплика' }[data.status] || data.status;
   if (data.status === 'empty') {
     lastText = '';
@@ -499,12 +559,12 @@ function handleResult(data) {
   if (data.status === 'new') {
     lastText = data.text;
     addLog(data);
-    if (data.audio) enqueueAudio(data.audio);
-    else enqueueSpeech(data.text);
+    if (data.audio) enqueueAudio(data.audio, seenAt, data.text);
+    else enqueueSpeech(data.text, data.role, seenAt);
   }
 }
 
-function addLog({ speaker, text, error, note, ocr_ms, total_ms }) {
+function addLog({ speaker, role, text, error, note, ocr_ms, total_ms }) {
   const li = document.createElement('li');
   if (note) {
     li.className = 'note';
@@ -513,10 +573,10 @@ function addLog({ speaker, text, error, note, ocr_ms, total_ms }) {
     li.innerHTML = `<span class="error"></span>`;
     li.firstChild.textContent = 'Ошибка: ' + error;
   } else {
-    if (speaker) {
+    if (speaker || role) {
       const sp = document.createElement('span');
       sp.className = 'speaker';
-      sp.textContent = speaker + ': ';
+      sp.textContent = (speaker || `(${ROLES[role] || role})`) + ': ';
       li.append(sp);
     }
     li.append(document.createTextNode(text));
@@ -552,31 +612,42 @@ function ensureAudio() {
 let speechUnlocked = false;
 
 // Queue items: { audio: ArrayBuffer } (server voice) or { text: string } (phone voice).
+// A line is dropped only if it waited too long (the game has moved on), not just because
+// another line arrived: that used to swallow phrases during fast dialogue.
+const MAX_AUDIO_QUEUE = 4;
+const STALE_MS = 12000;
+
 function enqueue(item) {
   audioQueue.push(item);
-  // Never fall behind: keep only the newest pending line.
-  while (audioQueue.length > 1) audioQueue.shift();
+  while (audioQueue.length > MAX_AUDIO_QUEUE) {
+    const dropped = audioQueue.shift();
+    addLog({ note: `пропущено (слишком много реплик подряд): ${dropped.label || ''}` });
+  }
   if (!playing) playNext();
 }
-function enqueueAudio(b64) {
+function enqueueAudio(b64, t = Date.now(), label = '') {
   if (!audioCtx || !b64) return;
-  enqueue({ audio: Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)).buffer });
+  enqueue({ audio: Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)).buffer, t, label });
 }
-function enqueueSpeech(text) {
+function enqueueSpeech(text, role = 'male', t = Date.now()) {
   if (!('speechSynthesis' in window)) {
     addLog({ error: 'браузер не умеет синтез речи' });
     return;
   }
-  enqueue({ text });
+  enqueue({ text, role, t, label: text });
 }
 
 async function playNext() {
-  const item = audioQueue.shift();
+  let item = audioQueue.shift();
+  while (item && Date.now() - item.t > STALE_MS) {
+    addLog({ note: `пропущено (устарело): ${item.label || ''}` });
+    item = audioQueue.shift();
+  }
   if (!item) { playing = false; return; }
   playing = true;
   try {
     if (item.text) {
-      speakOnDevice(item.text, playNext);
+      speakOnDevice(item.text, item.role, playNext);
       return;
     }
     const audio = await audioCtx.decodeAudioData(item.audio);
@@ -591,13 +662,14 @@ async function playNext() {
   }
 }
 
-function speakOnDevice(text, done) {
+function speakOnDevice(text, role, done) {
   const u = new SpeechSynthesisUtterance(text);
   const voice = russianVoices().find((v) => v.name === S.deviceVoice) || russianVoices()[0];
   if (voice) u.voice = voice;
   u.lang = voice?.lang || 'ru-RU';
   u.rate = Math.min(2, Math.max(0.5, 1 + S.rate / 100));
-  u.pitch = Math.min(2, Math.max(0, S.pitch / 100));
+  // The pitch slider deepens male roles; women keep the natural pitch.
+  u.pitch = role === 'female' ? 1 : Math.min(2, Math.max(0, S.pitch / 100));
   u.volume = Math.min(1, S.volume / 100);
   let finished = false;
   const finish = () => { if (!finished) { finished = true; done(); } };
@@ -608,23 +680,28 @@ function speakOnDevice(text, done) {
   speechSynthesis.speak(u);
 }
 
-btnTest.addEventListener('click', async () => {
-  ensureAudio();
-  const text = 'Артур, нам нужно поговорить. Проверка звука.';
-  if (S.voice === 'device') {
-    enqueueSpeech(text);
-    return;
-  }
-  const form = new FormData();
-  form.append('text', text);
-  form.append('voice', S.voice);
-  form.append('rate', rateParam());
-  try {
-    enqueueAudio((await api('api/tts', form)).audio);
-  } catch (err) {
-    addLog({ error: err.message });
-  }
-});
+// ▶ next to each role: say a sample line with that role's voice.
+for (const btn of document.querySelectorAll('button.play')) {
+  btn.addEventListener('click', async () => {
+    ensureAudio();
+    const role = btn.dataset.role;
+    const voice = S.voices[role] || 'device';
+    const text = TEST_LINES[role];
+    if (voice === 'device') {
+      enqueueSpeech(text, role);
+      return;
+    }
+    const form = new FormData();
+    form.append('text', text);
+    form.append('voice', voice);
+    form.append('rate', rateParam());
+    try {
+      enqueueAudio((await api('api/tts', form)).audio);
+    } catch (err) {
+      addLog({ error: err.message });
+    }
+  });
+}
 
 // ---------- wake lock ----------
 async function requestWakeLock() {
@@ -643,7 +720,6 @@ btnCamera.addEventListener('click', () => { ensureAudio(); startCamera(); });
 $('btnNow').addEventListener('click', () => {
   ensureAudio();
   if (!stream) return;
-  if (inFlight) { addLog({ note: 'ещё жду прошлый ответ' }); return; }
   lastText = '';
   addLog({ note: 'отправляю полосу вручную…' });
   sendStrip();

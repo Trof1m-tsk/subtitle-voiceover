@@ -41,13 +41,12 @@
     </fieldset>
 
     <fieldset>
-      <legend>Голос</legend>
-      <label>Голос
-        <select id="voice">
-          <option value="device">Голос телефона (бесплатно)</option>
-        </select>
-      </label>
-      <label id="deviceVoiceRow">Какой
+      <legend>Голоса</legend>
+      <label class="withPlay">Артур <select id="voice_arthur"></select><button type="button" class="play" data-role="arthur">▶</button></label>
+      <label class="withPlay">Мужчины <select id="voice_male"></select><button type="button" class="play" data-role="male">▶</button></label>
+      <label class="withPlay">Женщины <select id="voice_female"></select><button type="button" class="play" data-role="female">▶</button></label>
+      <p class="hint">Чтобы голоса различались, включи в RDR2: Настройки → Экран → Субтитры и «Имя говорящего в субтитрах».</p>
+      <label id="deviceVoiceRow">Голос телефона
         <select id="deviceVoice"></select>
       </label>
       <label id="pitchRow">Тон <input type="range" id="pitch" min="30" max="150" step="5"><output></output></label>
@@ -59,7 +58,6 @@
     <div class="buttons">
       <button id="btnStart" class="big primary" disabled>Старт</button>
       <button id="btnNow">Распознать сейчас</button>
-      <button id="btnTest">Тест звука</button>
       <button id="btnLock">Зафиксировать экспозицию</button>
       <button id="btnReset">Сбросить уголки</button>
     </div>

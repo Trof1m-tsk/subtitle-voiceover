@@ -6,7 +6,7 @@ primary_region = "fra"
 [build]
 
 [env]
-  OCR_MODEL = "claude-haiku-4-5"
+  OCR_MODEL = "claude-haiku-5-5"
   TTS_VOICE = "ru-RU-DmitryNeural"
 
 [http_service]

@@ -48,6 +48,8 @@ fieldset { border: 1px solid #333; border-radius: 8px; margin: 10px 0; padding: 
 legend { color: var(--muted); font-size: 13px; }
 label { display: grid; grid-template-columns: 90px 1fr 48px; align-items: center; gap: 8px; font-size: 14px; margin: 6px 0; }
 label select { grid-column: span 2; }
+label.withPlay select { grid-column: auto; min-width: 0; }
+button.play { padding: 6px 0; }
 output { font: 12px ui-monospace, monospace; text-align: right; color: var(--muted); }
 
 button {
