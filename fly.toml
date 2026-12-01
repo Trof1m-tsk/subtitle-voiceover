@@ -1,7 +1,7 @@
 # Fly.io config. The app name must be globally unique on Fly:
 # change it here if `fly apps create` says the name is taken.
 app = "subtitle-voiceover-trof1m"
-primary_region = "waw"
+primary_region = "fra"
 
 [build]
 
