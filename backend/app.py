@@ -73,8 +73,10 @@ OCR_PROMPT = """На изображении полоса с экрана тел�
 
 Задача: дословно прочитать текст субтитров.
 - Исправь только явные ошибки распознавания (искажённые буквы), не перефразируй.
-- Если перед репликой есть имя говорящего (например «Артур:» или «Датч ван дер Линде:»), вынеси его в поле speaker.
-  В text имя не включай.
+- Говорящий (speaker) это ТОЛЬКО имя в самом начале строки субтитра перед двоеточием, например «Артур:»,
+  «Датч ван дер Линде:», "Сэди:" (имя может быть в кавычках или заглавными буквами). Вынеси его в speaker,
+  в text не включай. Имя внутри самой реплики это обращение, а не говорящий: в «Привет, Артур, как дела?»
+  speaker пустой (или имя из подписи в начале строки), а не Артур. Не угадывай говорящего по смыслу реплики.
 - В полосе может быть несколько реплик сразу (например, Артур и Сьюзан). Верни КАЖДУЮ реплику отдельным
   элементом списка lines, в порядке сверху вниз, каждую со своим speaker. Одна реплика, перенесённая
   на две строки, это один элемент.
@@ -116,10 +118,15 @@ def is_same_line(a: str, b: str) -> bool:
     return difflib.SequenceMatcher(None, a, b).ratio() >= SAME_LINE_RATIO
 
 
+def clean_speaker(name: str) -> str:
+    """'«Артур»:' -> 'Артур' (quotes, colons and stray punctuation around the label removed)."""
+    return re.sub(r'^[\s«»"„“”\'‘’:,.\-]+|[\s«»"„“”\'‘’:,.\-]+$', "", name or "")
+
+
 def _parse_line(data: dict) -> dict:
     gender = str(data.get("speaker_gender") or "").strip().lower()
     return {
-        "speaker": str(data.get("speaker") or "").strip(),
+        "speaker": clean_speaker(str(data.get("speaker") or "")),
         "gender": gender if gender in ("male", "female") else "unknown",
         "text": str(data.get("text") or "").strip(),
     }
@@ -292,13 +299,12 @@ async def tts(text: str = Form(...), voice: str = Form(DEFAULT_VOICE), rate: str
     return {"status": "new", "text": text, "audio": base64.b64encode(audio).decode()}
 
 
-ARTHUR_NAMES = ("артур", "arthur", "морган")
-
-
 def speaker_role(speaker: str, gender: str) -> str:
-    """'arthur' | 'female' | 'male' (unknown speakers count as male: most of RDR2's cast)."""
-    name = speaker.lower()
-    if any(n in name for n in ARTHUR_NAMES):
+    """'arthur' | 'female' | 'male' (unknown speakers count as male: most of RDR2's cast).
+    Arthur only when the speaker label itself is Arthur ("Артур", "Артур Морган"), never because
+    his name appears somewhere inside the line."""
+    name = re.sub(r"\s+", " ", clean_speaker(speaker).lower().replace("ё", "е"))
+    if name.startswith(("артур", "arthur")) or name in ("морган", "артур морган", "arthur morgan"):
         return "arthur"
     if gender == "female":
         return "female"

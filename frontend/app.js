@@ -90,6 +90,26 @@ function rememberTexts(texts) {
   for (const text of texts || []) if (text) recentTexts.push({ text, t: now });
   recentTexts = recentTexts.filter((r) => now - r.t < RECENT_MS).slice(-12);
 }
+function normLine(s) {
+  return (s || '').toLowerCase().replace(/ё/g, 'е').replace(/[^\p{L}\p{N}\s]/gu, '').replace(/\s+/g, ' ').trim();
+}
+function bigrams(s) {
+  const out = new Map();
+  for (let i = 0; i < s.length - 1; i++) { const b = s.slice(i, i + 2); out.set(b, (out.get(b) || 0) + 1); }
+  return out;
+}
+// Same subtitle line despite small OCR differences.
+function sameLine(a, b) {
+  a = normLine(a); b = normLine(b);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const [short, long] = a.length <= b.length ? [a, b] : [b, a];
+  if (long.includes(short) && short.length >= 0.7 * long.length) return true;
+  const A = bigrams(a), B = bigrams(b);
+  let inter = 0;
+  for (const [k, v] of A) inter += Math.min(v, B.get(k) || 0);
+  return (2 * inter) / (a.length - 1 + b.length - 1) >= 0.85;
+}
 function recentList() {
   const now = Date.now();
   return recentTexts.filter((r) => now - r.t < RECENT_MS).map((r) => r.text);
@@ -235,7 +255,15 @@ async function loadServerVoices() {
   updateVoiceRow();
 }
 
-const rateParam = () => `${S.rate >= 0 ? '+' : ''}${S.rate}%`;
+const rateParam = (extra = 0) => {
+  const r = S.rate + extra;
+  return `${r >= 0 ? '+' : ''}${r}%`;
+};
+// Extra speed (in %) while lines are waiting: +10% per waiting line, up to +30%.
+function catchUpPercent() {
+  const backlog = audioQueue.length + inFlightCount + stripQueue.length;
+  return Math.min(30, Math.max(0, backlog - 1) * 10);
+}
 
 // ---------- API with access token ----------
 const TOKEN_KEY = 'subtitle-voiceover:token';
@@ -632,9 +660,21 @@ function captureForSend(img) {
   pumpStrips();
 }
 
-async function pumpStrips() {
-  if (inFlight || !stripQueue.length) return;
-  const item = stripQueue.shift();
+// Up to MAX_PARALLEL strips are recognized at once; results are still handled in capture order.
+const MAX_PARALLEL = 2;
+let inFlightCount = 0, seqNext = 0, seqDone = 0;
+const results = new Map();
+
+function pumpStrips() {
+  while (inFlightCount < MAX_PARALLEL && stripQueue.length) {
+    const item = stripQueue.shift();
+    recognize(item, seqNext++);
+  }
+  inFlight = inFlightCount > 0;
+}
+
+async function recognize(item, seq) {
+  inFlightCount++;
   inFlight = true;
   sentCount++;
   try {
@@ -642,13 +682,25 @@ async function pumpStrips() {
     form.append('image', await item.blob, 'strip.jpg');
     form.append('recent', JSON.stringify(recentList()));
     for (const role of Object.keys(ROLES)) form.append('voice_' + role, S.voices[role] || 'device');
-    form.append('rate', rateParam());
-    handleResult(await api('api/frame', form), item.t);
+    // When lines pile up, ask for faster speech so the voice catches up with the game.
+    form.append('rate', rateParam(catchUpPercent()));
+    results.set(seq, { data: await api('api/frame', form), t: item.t });
   } catch (err) {
-    addLog({ error: err.message });
+    results.set(seq, { error: err });
   } finally {
-    inFlight = false;
+    inFlightCount--;
+    flushResults();
     pumpStrips();
+  }
+}
+
+function flushResults() {
+  while (results.has(seqDone)) {
+    const r = results.get(seqDone);
+    results.delete(seqDone);
+    seqDone++;
+    if (r.error) addLog({ error: r.error.message });
+    else handleResult(r.data, r.t);
   }
 }
 
@@ -663,17 +715,20 @@ function handleResult(data, seenAt = Date.now()) {
     addLog({ note: `распознавание: субтитров не видно (${data.ocr_ms} мс)` });
     return;
   }
-  // Everything visible on screen counts as heard, so the next frame won't voice it again.
-  rememberTexts(data.texts);
-  if (data.status !== 'new') return;
+  if (data.status !== 'new') {
+    rememberTexts(data.texts); // still on screen: keep it fresh in the "already voiced" list
+    return;
+  }
   // Several lines can be on screen at once (e.g. Arthur and Susan): voice them top to bottom.
   const lines = data.lines || (data.text ? [data] : []);
   lines.forEach((ln, i) => {
+    if (recentList().some((old) => sameLine(old, ln.text))) return; // already voiced by a parallel request
     rememberTexts([ln.text]);
     addLog({ ...ln, ocr_ms: data.ocr_ms, total_ms: i === 0 ? data.total_ms : undefined });
     if (ln.audio) enqueueAudio(ln.audio, seenAt, ln.text);
     else enqueueSpeech(ln.text, ln.role, seenAt);
   });
+  rememberTexts(data.texts); // everything visible now counts as voiced
 }
 
 function addLog({ speaker, role, text, error, note, ocr_ms, total_ms }) {
@@ -726,8 +781,8 @@ let speechUnlocked = false;
 // Queue items: { audio: ArrayBuffer } (server voice) or { text: string } (phone voice).
 // A line is dropped only if it waited too long (the game has moved on), not just because
 // another line arrived: that used to swallow phrases during fast dialogue.
-const MAX_AUDIO_QUEUE = 4;
-const STALE_MS = 12000;
+const MAX_AUDIO_QUEUE = 8;
+const STALE_MS = 30000;
 
 function enqueue(item) {
   audioQueue.push(item);
@@ -765,6 +820,8 @@ async function playNext() {
     const audio = await audioCtx.decodeAudioData(item.audio);
     const src = audioCtx.createBufferSource();
     src.buffer = audio;
+    // Several lines still waiting: play a bit faster (slightly higher pitch) to catch up.
+    if (audioQueue.length >= 2) src.playbackRate.value = 1.12;
     src.connect(gainNode);
     src.onended = playNext;
     src.start();
@@ -779,7 +836,7 @@ function speakOnDevice(text, role, done) {
   const voice = russianVoices().find((v) => v.name === S.deviceVoice) || russianVoices()[0];
   if (voice) u.voice = voice;
   u.lang = voice?.lang || 'ru-RU';
-  u.rate = Math.min(2, Math.max(0.5, 1 + S.rate / 100));
+  u.rate = Math.min(2, Math.max(0.5, 1 + (S.rate + catchUpPercent()) / 100));
   // The pitch slider deepens male roles; women keep the natural pitch.
   u.pitch = role === 'female' ? 1 : Math.min(2, Math.max(0, S.pitch / 100));
   u.volume = Math.min(1, S.volume / 100);
