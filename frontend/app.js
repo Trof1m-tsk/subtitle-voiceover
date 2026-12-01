@@ -56,8 +56,11 @@ const MASK_STEP = 2;           // signature = binary bright-pixel mask sampled e
 const BRIGHT_LUM = 160;        // camera rarely sees TV white as pure 255
 const STABLE_RATIO = 0.12;     // mask changed less than this vs previous frame => image settled
 const CHANGED_RATIO = 0.15;    // mask changed more than this vs last sent strip => new subtitle
-const MIN_BRIGHT_RATIO = 0.004; // fewer bright pixels than this => no subtitles, skip
-const HEARTBEAT_MS = 4000;     // safety net: resend at least this often while there is bright text
+const LETTER_CONTRAST = 70;    // a letter cell has a neighbour at least this much darker
+const MIN_LETTER_RATIO = 0.004; // share of letter-like cells in the strip needed to call it text
+const MAX_TEXT_BAND = 0.6;     // 80% of letter-like cells must fit into this share of rows
+const MAX_LETTER_RUN = 12;     // average horizontal run of letter cells (in cells); a horizon is much longer
+const HEARTBEAT_MS = 5000;     // safety net: resend while text is on screen and the strip changed a bit
 const TV_ASPECT = 16 / 9;
 
 // ---------- elements ----------
@@ -452,16 +455,60 @@ function captureStrip() {
 function signature(img) {
   const { width: W, height: H, data } = img;
   const w = Math.ceil(W / MASK_STEP), h = Math.ceil(H / MASK_STEP);
-  const mask = new Uint8Array(w * h);
+  const mask = new Uint8Array(w * h);   // bright = possible subtitle letters
+  const lumGrid = new Uint8Array(w * h);
   let count = 0;
   for (let y = 0, my = 0; y < H; y += MASK_STEP, my++) {
     for (let x = 0, mx = 0; x < W; x += MASK_STEP, mx++) {
       const o = (y * W + x) * 4;
       const lum = 0.299 * data[o] + 0.587 * data[o + 1] + 0.114 * data[o + 2];
+      lumGrid[my * w + mx] = lum;
       if (lum > BRIGHT_LUM) { mask[my * w + mx] = 1; count++; }
     }
   }
-  return { sig: { mask, w, h, count }, brightRatio: count / (w * h) };
+  // Letters are thin bright strokes: a bright cell has a clearly darker cell within 2 cells.
+  // Big bright areas (sky, snow, fire) have no such neighbours inside them.
+  const rowEdged = new Uint32Array(h);
+  const edgedMask = new Uint8Array(w * h);
+  let edged = 0;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      if (!mask[i]) continue;
+      const limit = lumGrid[i] - LETTER_CONTRAST;
+      let near = false;
+      for (let dy = -2; dy <= 2 && !near; dy++) {
+        const yy = y + dy;
+        if (yy < 0 || yy >= h) continue;
+        for (let dx = -2; dx <= 2; dx++) {
+          const xx = x + dx;
+          if (xx >= 0 && xx < w && lumGrid[yy * w + xx] < limit) { near = true; break; }
+        }
+      }
+      if (near) { edged++; rowEdged[y]++; edgedMask[i] = 1; }
+    }
+  }
+  // Subtitles sit in one or two horizontal lines: most letter-like cells fall into few rows.
+  // Sparkles on grass or water are spread over the whole strip.
+  let band = 1;
+  if (edged) {
+    const rows = [...rowEdged].sort((a, b) => b - a);
+    let acc = 0, n = 0;
+    while (acc < edged * 0.8 && n < rows.length) acc += rows[n++];
+    band = n / h;
+  }
+  // Letters are short strokes; a horizon or a roof edge is one long contrasting line.
+  let runs = 0;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      if (edgedMask[y * w + x] && (x === 0 || !edgedMask[y * w + x - 1])) runs++;
+    }
+  }
+  const meanRun = runs ? edged / runs : 0;
+  const brightRatio = count / (w * h);
+  const letterRatio = edged / (w * h);
+  const textLike = letterRatio >= MIN_LETTER_RATIO && band <= MAX_TEXT_BAND && meanRun <= MAX_LETTER_RUN;
+  return { sig: { mask, w, h, count }, brightRatio, letterRatio, band, meanRun, textLike };
 }
 
 // Share of bright pixels in `a` with no bright pixel of `b` within 1 cell (and vice versa).
@@ -501,19 +548,22 @@ function tick() {
   try {
     const img = captureStrip();
     if (img) {
-      const { sig, brightRatio } = signature(img);
+      const { sig, letterRatio, band, textLike } = signature(img);
       const frameDiff = sigDiff(sig, prevSig);
       const sentDiff = sigDiff(sig, lastSentSig);
       prevSig = sig;
 
       const stable = frameDiff < STABLE_RATIO;
       const changed = sentDiff > CHANGED_RATIO;
-      const hasText = brightRatio >= MIN_BRIGHT_RATIO;
-      const heartbeat = hasText && Date.now() - lastSendTime > HEARTBEAT_MS;
+      // Only strips that look like subtitles ever go to the model: no text on screen = no requests.
+      const hasText = textLike;
+      // Safety net for a change the detector missed: only if the strip changed at least a little
+      // since the last send (an unchanged subtitle or scene never triggers a request).
+      const heartbeat = hasText && sentDiff > STABLE_RATIO / 2 && Date.now() - lastSendTime > HEARTBEAT_MS;
 
       let wait = '';
       if (!running) wait = 'не запущено';
-      else if (!hasText) wait = inFlight ? 'жду ответ сервера' : 'нет светлого текста';
+      else if (!hasText) wait = inFlight ? 'жду ответ сервера' : 'не шлю: не похоже на субтитры';
       else if (!stable && !heartbeat) wait = 'картинка ещё меняется';
       else if (!changed && !heartbeat) wait = inFlight ? 'жду ответ сервера' : 'без изменений';
 
@@ -550,7 +600,7 @@ function tick() {
       }
       statsEl.textContent =
         `Δкадр ${fmtNum(frameDiff)} (<${STABLE_RATIO}) · Δотпр ${fmtNum(sentDiff)} (>${CHANGED_RATIO}) · ` +
-        `светлых ${(brightRatio * 100).toFixed(2)}% · ` +
+        `буквы ${(letterRatio * 100).toFixed(1)}% · полоса ${band.toFixed(2)} · ${textLike ? 'похоже на субтитры' : 'субтитров нет'} · ` +
         `запросов ${sentCount} · в очереди ${stripQueue.length} · ${wait}` + (lastStatus ? ` · ответ: ${lastStatus}` : '');
     }
   } catch (err) {
